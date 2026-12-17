@@ -1,0 +1,103 @@
+name: CheerApp
+options:
+  bundleIdPrefix: com.guyshachar
+  deploymentTarget:
+    iOS: "17.0"
+  autogenerateSchemes: false
+configs:
+  Debug: debug
+  Release: release
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    # Team BLLS9LPHDG owns the "Cheer App Beta" App Store Connect record
+    # (bundle id com.guyshachar.cheerapp).
+    DEVELOPMENT_TEAM: BLLS9LPHDG
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
+    STRING_CATALOG_GENERATE_SYMBOLS: YES
+targets:
+  CheerApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/CheerApp
+    configFiles:
+      Debug: Config/App.xcconfig
+      Release: Config/App.xcconfig
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.guyshachar.cheerapp
+        PRODUCT_NAME: CheerApp
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_CFBundleDisplayName: CheerApp
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.entertainment
+    info:
+      path: Generated-Info.plist
+      properties:
+        CFBundleDisplayName: CheerApp
+        # $(VAR) references so a version bump in Config/App.xcconfig reaches the built app
+        # (XcodeGen otherwise bakes in the values from generation time).
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIRequiresFullScreen: true
+        UIStatusBarStyle: UIStatusBarStyleLightContent
+        CFBundleDevelopmentRegion: en
+        CFBundleLocalizations:
+          - en
+          - he
+        # Default server, editable in the app under "Server settings".
+        API_BASE_URL: $(API_BASE_URL)
+        # Join links: cheerapp://join?event=...&qr=...
+        CFBundleURLTypes:
+          - CFBundleURLName: com.guyshachar.cheerapp.join
+            CFBundleURLSchemes:
+              - cheerapp
+        NSCameraUsageDescription: "CheerApp scans the QR code for your zone or seat so it knows where you are in the crowd."
+        NSLocationWhenInUseUsageDescription: "CheerApp uses your location and nearby venue beacons to place you in the right part of the crowd, so your screen lights up with your section. Your location is not linked to your identity."
+        NSLocalNetworkUsageDescription: "CheerApp connects to the show server on your network to stay in sync with the crowd."
+        # Beta builds talk to a development server over plain HTTP (often a LAN IP).
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+        # Only standard HTTPS/TLS - exempt encryption; skips the export-compliance question.
+        ITSAppUsesNonExemptEncryption: false
+  CheerAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: CheerApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.guyshachar.cheerapp.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/CheerApp.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/CheerApp
+        BUNDLE_LOADER: $(TEST_HOST)
+schemes:
+  CheerApp:
+    build:
+      targets:
+        CheerApp: all
+        CheerAppTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - CheerAppTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

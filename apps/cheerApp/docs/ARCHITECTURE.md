@@ -2,11 +2,14 @@
 
 ## 1. Concept
 
-An **Event** (a game, a concert) has one **Show**: a timeline of **Cues**.
-Each cue says "at time T, for duration D, do effect X" — optionally scoped
+A **Client** (team, club, theater, stadium) runs **Events** (sports game,
+concert, show, opera) and keeps a library of reusable **Plays**. An event
+schedules any number of plays, each at its own start time — the event's
+**Program** — and the same play can be shared across events. A play is a
+list of **Actions** (cues). Each action says "at time T, for duration D, do effect X" — optionally scoped
 to one or more **Zones** of the venue (e.g. "north stand only" for a card
 stunt, or `ALL` for a whole-house blackout). Every fan's phone has joined
-the event, knows its own zone, has the full show timeline pre-downloaded,
+the event, knows its own zone, has the full program pre-downloaded,
 and knows its offset from a shared clock. When wall-clock time crosses a
 cue's scheduled instant, every phone in scope fires the effect at (as
 close to) the same instant.
@@ -23,25 +26,25 @@ a hostile, high-jitter network environment, and the sync must survive it.
 
 ```
                       ┌────────────────────┐
-                      │   Admin / Producer  │  authors a Show (timeline of Cues)
-                      │   console (web)     │  for an Event, publishes it
+                      │   Admin / Producer  │  manages Clients, the Play library,
+                      │   console (web)     │  Events, and schedules Plays on Events
                       └──────────┬──────────┘
                                  │ REST
                                  ▼
 ┌───────────────────────────────────────────────────────┐
 │                  CheerApp Backend (FastAPI)             │
-│  - Events / Shows / Zones CRUD                           │
+│  - Clients / Events / Zones / Plays / Program / Users     │
 │  - Asset storage (images/video/audio, CDN-fronted)        │
 │  - /time endpoint (HTTPS round-trip time source)          │
 │  - WS control channel per event (go-live, abort, delay)   │
 │  - Zone check-in (QR scan / beacon report -> zone id)      │
 └───────────────────────────────────────────────────────┘
-        │ REST (fetch show)     │ WS (control)     │ REST (check-in)
+        │ REST (fetch program)  │ WS (control)     │ REST (check-in)
         ▼                       ▼                   ▼
 ┌────────────────────────────────────────────────────────┐
 │                     Client (per phone)                   │
 │  1. Zone Identification  — scan QR or range BLE beacons   │
-│  2. Show Sync            — download show.json + assets    │
+│  2. Program Sync         — download plays + assets, 30s │
 │  3. Time Sync            — NTP-style offset vs. /time      │
 │  4. Cue Engine           — schedules & fires cues in scope │
 │  5. Effect Renderers     — torch / screen-color / image /  │
@@ -49,7 +52,7 @@ a hostile, high-jitter network environment, and the sync must survive it.
 └────────────────────────────────────────────────────────┘
 ```
 
-Web and iOS share the same backend contract (`shared/show.schema.json`)
+Web and iOS share the same backend contract (`shared/play.schema.json`)
 and the same *design* for the Cue Engine and Time Sync — see
 `web/src/timeSync.js` / `web/src/cueEngine.js` and
 `ios/Sources/TimeSyncService.swift` / `ios/Sources/CueEngine.swift`.
@@ -58,18 +61,23 @@ mean the same thing on every phone.
 
 ## 3. Data model
 
-- **Event** — a game/concert instance: id, venue, start time, list of zones.
-- **Zone** — a venue subdivision: id, human label (e.g. "North Stand"),
-  optional beacon UUID/major or QR token that maps to it.
-- **Show** — one timeline attached to an Event: `startAtUtc` + ordered `cues`.
-- **Cue** — `{ id, offsetMs, durationMs, type, params, zones }`. `offsetMs`
-  is relative to the show's `startAtUtc`, so the client computes one
-  absolute UTC instant per cue: `startAtUtc + offsetMs`.
-- **Cue types (v1)**: `flash` (torch strobe / screen strobe), `color`
-  (solid screen fill), `image`, `video`, `audio`.
+- **Client** — `team` / `club` / `theater` / `stadium`; owns events and plays.
+- **Event** — one occurrence: client, `eventType` (`sports_game` / `concert` /
+  `show` / `opera`), venue, start time, zones, `defaultUserType`.
+- **Zone** — a venue subdivision: id, human label (e.g. "North Stand"), QR
+  token, beacon majors, geofence, seat ranges (`LOCATION_ID.md`).
+- **Play** — a reusable, undated list of actions plus the assets they use.
+  Shared, not copied: editing it changes every event that schedules it.
+- **EventPlay** — one scheduled run of a play in an event, with its own
+  `startAtUtc`. An event's runs together are its **Program**.
+- **Action** — `{ id, offsetMs, durationMs, type, params, zones }`; fire time
+  is the run's `startAtUtc + offsetMs`. Types: `flash`, `screen_paint`,
+  `photo`, `audio`, `video`.
+- **EventUser** — an anonymous participant (random id per phone per event)
+  with a user type: `fans` / `supporters` / `public_crowd`.
 
-Full JSON shape: [`shared/show.schema.json`](../shared/show.schema.json),
-narrative version: [`docs/SHOW_FORMAT.md`](SHOW_FORMAT.md).
+Full shape and rules: [`docs/PLAY_FORMAT.md`](PLAY_FORMAT.md), JSON Schema
+[`shared/play.schema.json`](../shared/play.schema.json).
 
 ## 4. Why "pre-fetch the whole timeline" instead of "stream cues live"
 
@@ -94,7 +102,7 @@ but it is a convenience, not the sync mechanism.
   control to web pages. On web, `flash` cues render as full-screen
   strobe (white/black) instead of the camera LED. iOS renders true torch
   strobe via `AVCaptureDevice`. This must be visible to producers when
-  authoring a show (see `docs/SHOW_FORMAT.md`).
+  authoring a show (see `docs/PLAY_FORMAT.md`).
 - **Asset pre-fetch**: video/image/audio for a show must be fully
   downloaded and decoded/primed *before* showtime — first-frame decode
   latency at cue time would silently desync playback, and a stadium

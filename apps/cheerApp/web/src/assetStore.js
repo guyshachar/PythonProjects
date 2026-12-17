@@ -7,7 +7,7 @@
  * stadium's network is exactly the kind of hostile, high-jitter
  * environment a cue can't afford to depend on live.
  *
- * All assets download regardless of the viewer's zone (docs/SHOW_FORMAT.md
+ * All assets download regardless of the viewer's zone (docs/PLAY_FORMAT.md
  * "Field notes" — a cue not in your zone is still fetched, never fired),
  * so switching zones mid-show — not currently possible, but future-
  * proofing — wouldn't need a fetch at exactly the wrong moment.

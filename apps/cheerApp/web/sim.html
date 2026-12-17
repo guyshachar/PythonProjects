@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CheerApp — Crowd simulator</title>
+  <style>
+    html, body { margin: 0; min-height: 100%; background: #0b0d10; color: #e8ecf1; font: 14px/1.4 -apple-system, system-ui, sans-serif; }
+    main { max-width: 520px; margin: 0 auto; padding: 24px; }
+    h1 { font-size: 18px; margin: 0 0 4px; }
+    #status { color: #2ee66b; min-height: 1.4em; margin-bottom: 16px; font-variant-numeric: tabular-nums; }
+    .pitch { text-align: center; color: #8b95a3; font-size: 12px; letter-spacing: 2px; margin-bottom: 8px; }
+    #grid { display: grid; gap: 5px; }
+    .seat {
+      aspect-ratio: 1; border-radius: 6px; background: #000; border: 1px solid #262c35;
+      transition: background 40ms linear; position: relative;
+    }
+    .seat span { position: absolute; bottom: 2px; left: 0; right: 0; text-align: center; font-size: 9px; color: #3a4350; }
+    .rowlabel { color: #8b95a3; font-size: 11px; align-self: center; text-align: end; padding-inline-end: 4px; }
+    p.sub { color: #8b95a3; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="title">Crowd simulator</h1>
+    <div id="status">Loading…</div>
+    <div class="pitch">▲ PITCH ▲</div>
+    <div id="grid"></div>
+    <p class="sub">
+      Each tile is one simulated phone running the real CueEngine for its seat's zone, against one
+      shared clock sync. Open with <code>?event=&lt;eventId&gt;</code>. Seats named
+      <code>rNN-sNN</code> are laid out as rows × seats.
+    </p>
+  </main>
+  <script type="module">
+    import { ApiClient } from "./src/apiClient.js";
+    import { TimeSync } from "./src/timeSync.js";
+    import { CueEngine, colorRenderer, flashRenderer } from "./src/cueEngine.js";
+
+    const API_BASE = window.CHEERAPP_API_BASE || "http://localhost:5100";
+    const eventId = new URLSearchParams(location.search).get("event") || "heart_demo";
+    const status = (t) => (document.getElementById("status").textContent = t);
+    const api = new ApiClient(API_BASE);
+
+    async function main() {
+      const event = await api.getEvent(eventId);
+      document.getElementById("title").textContent = `Crowd simulator — ${event.name}`;
+
+      // Lay seats out by row/seat when ids look like rNN-sNN, else 10 per row.
+      const parsed = event.zones.map((z) => {
+        const m = /^r(\d+)-s(\d+)$/.exec(z.zoneId);
+        return { zone: z, row: m ? +m[1] : null, seat: m ? +m[2] : null };
+      });
+      const gridded = parsed.every((p) => p.row !== null);
+      const cols = gridded ? Math.max(...parsed.map((p) => p.seat)) : 10;
+      const grid = document.getElementById("grid");
+      grid.style.gridTemplateColumns = `${gridded ? "36px " : ""}repeat(${cols}, 1fr)`;
+
+      const cells = new Map();
+      const rows = gridded ? [...new Set(parsed.map((p) => p.row))].sort((a, b) => a - b) : null;
+      if (gridded) {
+        for (const r of rows) {
+          grid.append(Object.assign(document.createElement("div"), { className: "rowlabel", textContent: `R${r}` }));
+          for (const p of parsed.filter((p) => p.row === r).sort((a, b) => a.seat - b.seat)) {
+            const cell = Object.assign(document.createElement("div"), { className: "seat", title: p.zone.label });
+            cell.innerHTML = `<span>${p.seat}</span>`;
+            grid.append(cell);
+            cells.set(p.zone.zoneId, cell);
+          }
+        }
+      } else {
+        for (const p of parsed) {
+          const cell = Object.assign(document.createElement("div"), { className: "seat", title: p.zone.label });
+          grid.append(cell);
+          cells.set(p.zone.zoneId, cell);
+        }
+      }
+
+      status("Syncing clock…");
+      const timeSync = new TimeSync(`${API_BASE}/time`);
+      await timeSync.start();
+
+      let program = await api.getProgram(eventId);
+      while (!program.plays.length) {
+        status("Waiting for a scheduled play…");
+        await new Promise((r) => setTimeout(r, 3000));
+        program = await api.getProgram(eventId);
+      }
+
+      // One engine per seat per scheduled play. The simulator renders the
+      // screen actions (screen_paint, flash) only — photo/audio/video need
+      // downloaded assets and are skipped here.
+      for (const sp of program.plays) {
+        for (const [zoneId, cell] of cells) {
+          new CueEngine({ startAtUtc: sp.startAtUtc, cues: sp.play.actions }, timeSync, {
+            zoneId,
+            renderers: { screen_paint: colorRenderer(cell), flash: flashRenderer(cell) },
+          }).start();
+        }
+      }
+
+      const windows = program.plays.map((sp) => {
+        const start = Date.parse(sp.startAtUtc);
+        return { name: sp.play.name, start, end: start + Math.max(0, ...sp.play.actions.map((a) => a.offsetMs + a.durationMs)) };
+      });
+      setInterval(() => {
+        const now = timeSync.serverNow();
+        const live = windows.find((w) => now >= w.start && now <= w.end);
+        const next = windows.filter((w) => w.start > now).sort((a, b) => a.start - b.start)[0];
+        if (live) status(`"${live.name}" is live — ${((now - live.start) / 1000).toFixed(1)}s`);
+        else if (next) status(`${cells.size} phones synced (±${Math.round(timeSync.confidenceMs)}ms) — "${next.name}" starts in ${Math.ceil((next.start - now) / 1000)}s`);
+        else status("Program finished. Re-run scripts/create_heart_demo.py to schedule another run (reload this page).");
+      }, 200);
+    }
+
+    main().catch((err) => status(`Error: ${err.message}`));
+  </script>
+</body>
+</html>

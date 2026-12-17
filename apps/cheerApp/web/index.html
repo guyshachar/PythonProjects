@@ -23,6 +23,23 @@
       border-radius: 4px; padding: 2px 8px; cursor: pointer;
     }
     #langSwitch button[aria-pressed="true"] { background: #0f0; color: #000; }
+    #seatBtn {
+      font: inherit; color: #0f0; background: transparent; border: 1px solid #0f0;
+      border-radius: 4px; padding: 2px 8px; cursor: pointer; flex: 0 0 auto;
+    }
+    #seatPanel {
+      position: fixed; top: 44px; left: 12px; right: 12px; z-index: 3; display: none;
+      background: #111; border: 1px solid #0f0; border-radius: 10px; padding: 14px;
+      font: 14px/1.4 -apple-system, system-ui, sans-serif; color: #ddd;
+    }
+    #seatPanel.open { display: block; }
+    #seatPanel .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 8px 0 12px; }
+    #seatPanel label { font-size: 11px; color: #8a8; }
+    #seatPanel input { width: 100%; box-sizing: border-box; font: inherit; padding: 6px; border-radius: 6px; border: 1px solid #333; background: #000; color: #fff; }
+    #seatPanel .actions { display: flex; gap: 8px; justify-content: flex-end; }
+    #seatPanel button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid #0f0; background: transparent; color: #0f0; cursor: pointer; }
+    #seatPanel button.primary { background: #0f0; color: #000; }
+    #seatMsg { font-size: 12px; min-height: 1em; margin-top: 8px; color: #fc5; }
     #joinGate {
       position: fixed; top: 40px; left: 0; right: 0; bottom: 0; z-index: 2;
       display: flex; align-items: center; justify-content: center; background: #000;
@@ -37,12 +54,28 @@
 <body>
   <div id="topBar">
     <div id="status">Loading…</div>
+    <button type="button" id="seatBtn">My seat</button>
     <div id="langSwitch">
       <button type="button" data-lang="en">EN</button>
       <button type="button" data-lang="he">עב</button>
     </div>
   </div>
   <div id="stage"></div>
+  <form id="seatPanel" autocomplete="off">
+    <div id="seatHint">Enter the seat on your ticket so CheerApp knows exactly where you are.</div>
+    <div class="grid">
+      <div><label for="seatGate">Gate</label><input id="seatGate" name="gate" maxlength="20" /></div>
+      <div><label for="seatSection">Section</label><input id="seatSection" name="section" maxlength="20" required /></div>
+      <div><label for="seatRow">Row</label><input id="seatRow" name="row" maxlength="10" required /></div>
+      <div><label for="seatSeat">Seat</label><input id="seatSeat" name="seat" maxlength="10" required /></div>
+    </div>
+    <div class="actions">
+      <button type="button" id="seatClear">Clear</button>
+      <button type="button" id="seatCancel">Close</button>
+      <button type="submit" class="primary" id="seatSave">Save</button>
+    </div>
+    <div id="seatMsg"></div>
+  </form>
   <div id="joinGate"><button id="joinBtn">Tap to join the show</button></div>
   <script type="module" src="./src/main.js"></script>
 </body>

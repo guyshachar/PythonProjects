@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sign-in tokens (auth/AuthStore.kt) never leave the device. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="cheerapp_auth.xml" />
+</full-backup-content>

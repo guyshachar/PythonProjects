@@ -1,0 +1,107 @@
+import XCTest
+import SwiftUI
+@testable import CheerApp
+
+final class JoinLinkTests: XCTestCase {
+    func testWebJoinUrl() {
+        let t = JoinLink.parse("https://x.example/index.html?event=heart_demo&qr=tok123")
+        XCTAssertEqual(t, JoinTarget(eventId: "heart_demo", qrToken: "tok123"))
+    }
+
+    func testAppLinkWithSeatAndUserType() {
+        let t = JoinLink.parse("cheerapp://join?event=e1&gate=G2&section=A&row=3&seat=7&userType=supporters")
+        XCTAssertEqual(t?.seat, SeatReport(section: "A", row: "3", seat: "7", gate: "G2"))
+        XCTAssertEqual(t?.userType, "supporters")
+        XCTAssertNil(t?.qrToken)
+    }
+
+    func testUnknownUserTypeIgnoredAndMissingEventRejected() {
+        XCTAssertNil(JoinLink.parse("cheerapp://join?event=e1&userType=vip")?.userType)
+        XCTAssertNil(JoinLink.parse("cheerapp://join?qr=abc"))
+        XCTAssertNil(JoinLink.parse("not a link"))
+    }
+
+    func testPercentDecoding() {
+        XCTAssertEqual(JoinLink.parse("https://h/?event=a%20b&section=North%2FEast&row=1&seat=2")?.seat?.section, "North/East")
+    }
+}
+
+final class OffsetMathTests: XCTestCase {
+    func testSymmetricRoundTrip() {
+        let s = OffsetMath.sample(t0: 1000, t1: 1550, t2: 1560, t3: 1110)
+        XCTAssertEqual(s.delayMs, 100)
+        XCTAssertEqual(s.offsetMs, 500)
+    }
+
+    func testMedianOfLowestDelay() throws {
+        let samples = (0..<8).map { TimeSample(delayMs: Double($0 * 10), offsetMs: Double(100 + $0)) }
+        let e = try OffsetMath.estimate(samples)
+        // keep 6 lowest delays (offsets 100...105) -> median 102.5
+        XCTAssertEqual(e.offsetMs, 102.5)
+        XCTAssertEqual(e.confidenceMs, 0)
+    }
+
+    func testTooFewSamplesThrows() {
+        XCTAssertThrowsError(try OffsetMath.estimate([TimeSample(delayMs: 1, offsetMs: 1)]))
+    }
+}
+
+final class CueSchedulingTests: XCTestCase {
+    func testDecide() {
+        XCTAssertEqual(CueScheduling.decide(msUntil: 5000), .coarseWait)
+        XCTAssertEqual(CueScheduling.decide(msUntil: 100), .fine)
+        XCTAssertEqual(CueScheduling.decide(msUntil: -1000), .fine)
+        XCTAssertEqual(CueScheduling.decide(msUntil: -2000), .drop)
+    }
+
+    func testPlanSortsAndEndMs() {
+        let cues = [cue("b", 500, 100, ["ALL"]), cue("a", 0, 1000, ["r01-s01"])]
+        let tl = Timeline(startAtUtc: "2026-12-17T10:00:00Z", cues: cues)
+        let start = ISOTime.epochMs("2026-12-17T10:00:00Z")!
+        XCTAssertEqual(CueScheduling.planAll(tl).map(\.cue.id), ["a", "b"])
+        XCTAssertEqual(CueScheduling.endMs(tl), start + 1000)
+        XCTAssertTrue(CueScheduling.inScope(cues[0], zoneId: "x"))
+        XCTAssertFalse(CueScheduling.inScope(cues[1], zoneId: "x"))
+    }
+
+    func testIsoWithMicroseconds() {
+        XCTAssertEqual(ISOTime.epochMs("2026-12-17T10:00:00.123456+00:00"), ISOTime.epochMs("2026-12-17T10:00:00.123Z"))
+    }
+
+    private func cue(_ id: String, _ off: Int64, _ dur: Int64, _ zones: [String]) -> Cue {
+        Cue(id: id, offsetMs: off, durationMs: dur, type: "screen_paint", params: ["hex": .string("#ff0000")], zones: zones)
+    }
+}
+
+final class ProgramTests: XCTestCase {
+    let json = """
+    {"eventId":"heart_demo","plays":[{"scheduleId":"sch_1","startAtUtc":"2026-12-17T10:00:00Z",
+     "play":{"schemaVersion":"v2","playId":"play_red_heart","clientId":"c1","name":"Red Heart","updatedAt":"2026-12-17T09:00:00.5Z",
+       "assets":[{"assetId":"pic","type":"image","url":"http://localhost:5100/assets/p.png"}],
+       "actions":[{"id":"a1","offsetMs":0,"durationMs":1000,"type":"photo","params":{"assetId":"pic"},"zones":["ALL"]},
+                  {"id":"a2","offsetMs":1000,"durationMs":500,"type":"flash","params":{"frequencyHz":8},"zones":["r01-s01"]}]}}]}
+    """
+
+    func testDecodeAndNamespace() throws {
+        let p = try JSONDecoder().decode(Program.self, from: Data(json.utf8))
+        XCTAssertEqual(p.plays.count, 1)
+        let sp = p.plays[0]
+        XCTAssertEqual(sp.play.namespacedAssets().first?.assetId, "play_red_heart/pic")
+        XCTAssertEqual(sp.timeline().cues.first?.assetId, "play_red_heart/pic")
+        XCTAssertEqual(sp.timeline().cues[1].frequencyHz, 8)
+        XCTAssertEqual(sp.version, "2026-12-17T09:00:00.5Z|2026-12-17T10:00:00Z")
+    }
+
+    func testAssetUrlRewrittenToServer() {
+        let api = ApiClient(baseUrl: "http://192.168.1.5:5100/")
+        XCTAssertEqual(api.resolveAssetUrl("http://localhost:5100/assets/p.png")?.absoluteString, "http://192.168.1.5:5100/assets/p.png")
+        XCTAssertEqual(api.resolveAssetUrl("https://cdn.example/x.mp4")?.absoluteString, "https://cdn.example/x.mp4")
+        XCTAssertEqual(api.presenceURL("e 1")?.absoluteString, "ws://192.168.1.5:5100/events/e%201/live?role=fan")
+    }
+
+    func testHexColor() {
+        XCTAssertNotNil(Color(hex: "#FF0000"))
+        XCTAssertNotNil(Color(hex: "00ff0080"))
+        XCTAssertNil(Color(hex: "red"))
+    }
+}

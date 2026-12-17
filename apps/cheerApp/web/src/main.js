@@ -1,22 +1,26 @@
 import { ApiClient } from "./apiClient.js";
 import { TimeSync } from "./timeSync.js";
-import { CueEngine, flashRenderer, colorRenderer, imageRenderer, videoRenderer, mediaRenderer } from "./cueEngine.js";
+import { ProgramRunner } from "./programRunner.js";
 import { WakeLockKeeper } from "./wakeLock.js";
 import { AssetStore } from "./assetStore.js";
+import { LocationReporter, userIdFor } from "./locationReporter.js";
 import { SUPPORTED_LANGS, applyLangToDocument, detectLang, saveLang, t } from "./i18n.js";
 
 // Real join flow: open this page as
-//   index.html?event=<eventId>&qr=<qrToken>
+//   index.html?event=<eventId>[&qr=<qrToken>][&userType=fans|supporters|public_crowd]
+//                             [&section=..&row=..&seat=..[&gate=..]]
 // `qr` comes from the venue's zone QR code and is optional — without it
 // you join as zone "ALL": an unscanned viewer still gets whole-venue
-// cues, just not zone-scoped ones (cueEngine.js's zone filter), which is
-// the correct fail-safe per docs/ARCHITECTURE.md §3.
+// actions, just not zone-scoped ones, which is the correct fail-safe per
+// docs/ARCHITECTURE.md §3. `userType` (e.g. on links handed out in the home
+// end) overrides the event's default user type.
 //
-// All of the show's assets (image/video/audio) are downloaded and primed
-// — see assetStore.js — before the CueEngine ever starts. If any asset
-// fails to download or fails its integrity check, main() throws and the
-// join aborts with an error rather than starting a show some cues can't
-// actually render — see docs/ARCHITECTURE.md §5.
+// The page runs the event's whole program — every scheduled play
+// (programRunner.js). All of their assets are downloaded and primed
+// before any engine starts; if one fails on first load, main() throws
+// rather than starting a program some actions can't render
+// (docs/ARCHITECTURE.md §5). The program is re-polled every 30s so plays
+// scheduled or edited later are picked up without a reload.
 //
 // A "Tap to join" gate blocks starting the engine (not the setup work
 // before it — that runs immediately) because Chrome/Safari refuse
@@ -26,7 +30,8 @@ import { SUPPORTED_LANGS, applyLangToDocument, detectLang, saveLang, t } from ".
 // (NotAllowedError from a bare page-load with no click).
 
 const API_BASE = window.CHEERAPP_API_BASE || "http://localhost:5100";
-const SHOW_POLL_INTERVAL_MS = 5000;
+const PROGRAM_POLL_INTERVAL_MS = 5000; // while nothing is scheduled yet
+const PROGRAM_REFRESH_MS = 30_000; // once running
 
 const stage = document.getElementById("stage");
 const statusEl = document.getElementById("status");
@@ -65,7 +70,82 @@ function initLangSwitch(currentLang) {
 
 function getParams() {
   const params = new URLSearchParams(window.location.search);
-  return { eventId: params.get("event"), qrToken: params.get("qr") };
+  // A seat QR (seat-back sticker, or a link printed per seat) carries
+  // section/row/seat (+ optional gate) alongside the event id.
+  const section = params.get("section"), row = params.get("row"), seatNo = params.get("seat");
+  const seat = section && row && seatNo ? { section, row, seat: seatNo, ...(params.get("gate") ? { gate: params.get("gate") } : {}) } : null;
+  return { eventId: params.get("event"), qrToken: params.get("qr"), seat, userType: params.get("userType") };
+}
+
+// --- "My seat" (gate/section/row/seat entered by the fan) -------------------
+// Saved per event in sessionStorage (anonymous, gone with the tab) and sent
+// with every location report; the backend maps it to a zone via the event's
+// seat ranges and it outranks every other location signal.
+
+const seatKey = (eventId) => `cheerapp:seat:${eventId}`;
+function loadSeat(eventId) {
+  try {
+    return JSON.parse(sessionStorage.getItem(seatKey(eventId)));
+  } catch {
+    return null;
+  }
+}
+function saveSeat(eventId, seat) {
+  if (seat) sessionStorage.setItem(seatKey(eventId), JSON.stringify(seat));
+  else sessionStorage.removeItem(seatKey(eventId));
+}
+
+/** @param {() => import('./locationReporter.js').LocationReporter | null} getReporter */
+function initSeatPanel(eventId, getReporter) {
+  const panel = document.getElementById("seatPanel");
+  const btn = document.getElementById("seatBtn");
+  const msg = document.getElementById("seatMsg");
+  const f = panel.elements;
+  for (const [id, key] of [["seatHint", "seatHint"], ["seatSave", "seatSave"], ["seatClear", "seatClear"], ["seatCancel", "seatClose"]]) {
+    document.getElementById(id).textContent = t(lang, key);
+  }
+  for (const [name, key] of [["gate", "seatGate"], ["section", "seatSection"], ["row", "seatRow"], ["seat", "seatSeat"]]) {
+    panel.querySelector(`label[for=seat${name[0].toUpperCase()}${name.slice(1)}]`).textContent = t(lang, key);
+  }
+  const label = () => {
+    const s = loadSeat(eventId);
+    btn.textContent = s ? t(lang, "seatBtnSet", s.section, s.row, s.seat) : t(lang, "seatBtn");
+  };
+  label();
+  if (!eventId) btn.style.display = "none";
+
+  btn.addEventListener("click", () => {
+    const s = loadSeat(eventId) ?? {};
+    f.gate.value = s.gate ?? "";
+    f.section.value = s.section ?? "";
+    f.row.value = s.row ?? "";
+    f.seat.value = s.seat ?? "";
+    msg.textContent = "";
+    panel.classList.add("open");
+  });
+  document.getElementById("seatCancel").addEventListener("click", () => panel.classList.remove("open"));
+
+  const send = async (seat) => {
+    saveSeat(eventId, seat);
+    label();
+    const reporter = getReporter();
+    if (!reporter) return; // picked up when the reporter starts
+    msg.textContent = t(lang, "seatSaving");
+    const result = await reporter.setSeat(seat);
+    if (!result) msg.textContent = t(lang, "seatOffline");
+    else if (seat && result.seatRecognized === false) msg.textContent = t(lang, "seatNotRecognized");
+    else {
+      msg.textContent = seat ? t(lang, "seatRecognized") : "";
+      setTimeout(() => panel.classList.remove("open"), seat ? 1200 : 0);
+    }
+  };
+  panel.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const seat = { section: f.section.value.trim(), row: f.row.value.trim(), seat: f.seat.value.trim() };
+    if (f.gate.value.trim()) seat.gate = f.gate.value.trim();
+    send(seat);
+  });
+  document.getElementById("seatClear").addEventListener("click", () => send(null));
 }
 
 /** Resolves on the first tap of the join gate — starts listening
@@ -80,40 +160,47 @@ function removeJoinGate() {
   document.getElementById("joinGate")?.remove();
 }
 
-/** Poll GET .../show until the producer has published one. */
-async function waitForShow(api, eventId, onWaiting) {
-  for (;;) {
-    const show = await api.getShow(eventId);
-    if (show) return show;
-    onWaiting();
-    await new Promise((resolve) => setTimeout(resolve, SHOW_POLL_INTERVAL_MS));
-  }
+/** Holds a fan-role connection to the event's live channel so the admin
+ * screen can count connected devices (backend EventSummary.connectedDevices).
+ * Presence only — the show never depends on it (docs/ARCHITECTURE.md §4),
+ * so failures just retry quietly in the background. */
+function keepPresence(eventId) {
+  const wsUrl = `${API_BASE.replace(/^http/, "ws")}/events/${encodeURIComponent(eventId)}/live?role=fan`;
+  let ws = null;
+  let closed = false;
+  const connect = () => {
+    if (closed) return;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      setTimeout(connect, 5000);
+      return;
+    }
+    ws.addEventListener("close", () => setTimeout(connect, 5000));
+  };
+  connect();
+  return () => {
+    closed = true;
+    ws?.close();
+  };
 }
 
-/** Attaches primed video elements to the stage (visible, initially
- * transparent — videoRenderer toggles opacity per cue) and audio
- * elements to a hidden host. Assets with no matching cue type still get
- * a <video>/<audio> element from AssetStore; harmless, just unused. */
-function attachMediaElements(assetStore, assets) {
-  const audioHost = document.createElement("div");
-  audioHost.style.display = "none";
-  document.body.appendChild(audioHost);
-
-  for (const asset of assets) {
-    const entry = assetStore.get(asset.assetId);
-    if (!entry?.mediaEl) continue;
-    if (asset.type === "video") {
-      entry.mediaEl.style.cssText =
-        "position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity 40ms linear;";
-      stage.appendChild(entry.mediaEl);
-    } else {
-      audioHost.appendChild(entry.mediaEl);
-    }
+/** Poll the program until at least one play is scheduled. */
+async function waitForProgram(api, eventId, onWaiting) {
+  for (;;) {
+    const program = await api.getProgram(eventId);
+    if (program.plays.length) return program;
+    onWaiting();
+    await new Promise((resolve) => setTimeout(resolve, PROGRAM_POLL_INTERVAL_MS));
   }
 }
 
 async function main() {
-  const { eventId, qrToken } = getParams();
+  const { eventId, qrToken, seat: seatFromUrl, userType } = getParams();
+  if (seatFromUrl) saveSeat(eventId, seatFromUrl);
+  let awaitingTap = false;
+  let locReporter = null; // not "location": would shadow window.location
+  initSeatPanel(eventId, () => locReporter);
   if (!eventId) {
     removeJoinGate();
     setStatus(t(lang, "noEvent"));
@@ -128,6 +215,10 @@ async function main() {
   const event = await api.getEvent(eventId); // throws (and aborts main()) if the event doesn't exist
 
   setStatus(t(lang, "joined", event.name));
+  // Register as a participant (anonymous per-event id). Best-effort: the show
+  // doesn't depend on it, and location reports would create the user anyway.
+  api.joinEvent(eventId, userIdFor(eventId), ["fans", "supporters", "public_crowd"].includes(userType) ? userType : null).catch(() => {});
+  const stopPresence = keepPresence(eventId);
   const timeSync = new TimeSync(`${API_BASE}/time`);
   const timeSyncStarted = timeSync.start();
 
@@ -143,65 +234,86 @@ async function main() {
     }
   }
 
+  // Continuous location (QR + GPS, fused server-side): the zone can change
+  // mid-show if the fan moves; the CueEngine reads it at fire time.
+  locReporter = new LocationReporter(API_BASE, eventId, {
+    qrToken,
+    seat: loadSeat(eventId),
+    onZone: (r) => {
+      const changed = zoneId !== (r.zoneId ?? "ALL");
+      zoneId = r.zoneId ?? "ALL";
+      if (changed && awaitingTap) setStatus(t(lang, "readyTap", zoneId)); // countdown/live text refreshes itself every second
+    },
+  });
+  locReporter.start();
+
   await timeSyncStarted;
   setStatus(t(lang, "syncedWaitingShow", zoneId, Math.round(timeSync.confidenceMs)));
 
-  const show = await waitForShow(api, eventId, () => setStatus(t(lang, "waitingForPublish", zoneId)));
+  let program = await waitForProgram(api, eventId, () => setStatus(t(lang, "waitingForPublish", zoneId)));
 
+  const audioHost = document.createElement("div");
+  audioHost.style.display = "none";
+  document.body.appendChild(audioHost);
+  let wasBackgrounded = false;
   const assetStore = new AssetStore();
+  const runner = new ProgramRunner({
+    stage,
+    audioHost,
+    assetStore,
+    timeSync,
+    zoneOf: () => zoneId,
+    onVisibilityChange: (hidden) => {
+      if (hidden) wasBackgrounded = true;
+      else if (wasBackgrounded) setStatus(t(lang, "backgroundedWarning"));
+    },
+  });
+
   setStatus(t(lang, "downloadingAssets", zoneId));
-  await assetStore.preload(show.assets, (done, total) => {
+  await runner.prepare(program, (done, total) => {
     if (total > 0) setStatus(t(lang, "downloadingAssetsProgress", zoneId, done, total));
   });
-  attachMediaElements(assetStore, show.assets);
 
   setStatus(t(lang, "readyTap", zoneId));
+  awaitingTap = true;
   await tapped;
+  awaitingTap = false;
   removeJoinGate();
 
   const wakeLock = new WakeLockKeeper();
   await wakeLock.start();
 
-  const mediaElFor = (assetId) => assetStore.get(assetId)?.mediaEl;
-  let wasBackgrounded = false;
-  const engine = new CueEngine(show, timeSync, {
-    zoneId,
-    renderers: {
-      flash: flashRenderer(stage),
-      color: colorRenderer(stage),
-      image: imageRenderer(stage, (assetId) => assetStore.get(assetId)?.objectUrl),
-      video: videoRenderer(mediaElFor),
-      audio: mediaRenderer(mediaElFor),
-    },
-    onVisibilityChange: (hidden) => {
-      if (hidden) {
-        wasBackgrounded = true;
-      } else if (wasBackgrounded) {
-        setStatus(t(lang, "backgroundedWarning"));
-      }
-    },
-  });
+  runner.sync(program);
 
-  const startAtMs = Date.parse(show.startAtUtc);
-  const foregroundReminder = t(lang, "foregroundReminder");
-  let countdownTimer = null;
-  const updateCountdown = () => {
-    const untilStartMs = startAtMs - timeSync.serverNow();
-    if (untilStartMs <= 0) {
-      setStatus(t(lang, "showLive", zoneId, foregroundReminder));
-      clearInterval(countdownTimer);
-      return;
+  // Pick up plays scheduled/edited/removed after joining. A failed refresh
+  // (network, or an asset that won't download) keeps running what we have.
+  const refreshTimer = setInterval(async () => {
+    try {
+      const next = await api.getProgram(eventId);
+      await runner.prepare(next);
+      runner.sync(next);
+      program = next;
+    } catch (err) {
+      console.warn("program refresh failed", err);
     }
-    setStatus(t(lang, "showStartsIn", zoneId, Math.ceil(untilStartMs / 1000), foregroundReminder));
-  };
-  countdownTimer = setInterval(updateCountdown, 1000);
-  updateCountdown();
+  }, PROGRAM_REFRESH_MS);
 
-  engine.start();
+  const foregroundReminder = t(lang, "foregroundReminder");
+  const updateStatus = () => {
+    const pos = runner.position(timeSync.serverNow());
+    if (pos.state === "live") setStatus(t(lang, "playLive", zoneId, pos.name, foregroundReminder));
+    else if (pos.state === "upcoming" || pos.state === "between") setStatus(t(lang, "playStartsIn", zoneId, pos.name, pos.secs, foregroundReminder));
+    else if (pos.state === "ended") setStatus(t(lang, "programEnded", zoneId));
+  };
+  const statusTimer = setInterval(updateStatus, 1000);
+  updateStatus();
 
   window.addEventListener("beforeunload", () => {
-    clearInterval(countdownTimer);
-    engine.stop();
+    clearInterval(statusTimer);
+    clearInterval(refreshTimer);
+    stopPresence();
+    locReporter.stop();
+    runner.stop();
     timeSync.stop();
     wakeLock.stop();
     assetStore.clear();

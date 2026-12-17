@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `app` is impo
 
 from app.config import database_url  # noqa: E402
 from app.db import Base  # noqa: E402
-from app.db_models import AssetORM, CueORM, EventORM, ShowORM, ZoneORM  # noqa: E402,F401  (registers tables on Base.metadata)
+import app.db_models  # noqa: E402,F401  (registers every table on Base.metadata)
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

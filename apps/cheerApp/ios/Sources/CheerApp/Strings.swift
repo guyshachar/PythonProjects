@@ -1,0 +1,146 @@
+import Foundation
+
+/// English/Hebrew UI strings, switchable in-app (EN / עב) like the web and Android clients.
+/// Kept as a table rather than .strings files so the language can change at runtime without
+/// relaunching mid-show. Same wording as android/app/src/main/res/values(-iw)/strings.xml.
+enum Lang: String, CaseIterable {
+    case en, he
+
+    static var deviceDefault: Lang {
+        (Locale.preferredLanguages.first ?? "en").hasPrefix("he") || (Locale.preferredLanguages.first ?? "").hasPrefix("iw") ? .he : .en
+    }
+
+    var isRTL: Bool { self == .he }
+
+    func t(_ key: String, _ args: CVarArg...) -> String {
+        let table = self == .he ? Strings.he : Strings.en
+        let format = table[key] ?? Strings.en[key] ?? key
+        return args.isEmpty ? format : String(format: format, arguments: args)
+    }
+}
+
+enum Strings {
+    static let en: [String: String] = [
+        "join_title": "Join the show",
+        "join_subtitle": "Scan your zone's QR code, or enter the event ID from your join link.",
+        "scan_qr": "Scan zone QR code",
+        "or": "or",
+        "event_id": "Event ID",
+        "join_without_zone": "Join whole venue",
+        "server_url": "Server URL",
+        "advanced": "Server settings",
+        "scan_failed": "Couldn't read that QR code: %@",
+        "qr_not_cheerapp": "That QR code isn't a CheerApp join code.",
+        "camera_unavailable": "The camera isn't available. Allow camera access in Settings, or enter the event ID.",
+        "cancel": "Cancel",
+        "leave": "Leave",
+        "joining_event": "Joining event…",
+        "joined": "Joined \"%@\" — syncing clock…",
+        "qr_not_recognized": "QR code not recognized for this event — continuing without a zone.",
+        "synced_waiting_show": "Zone: %@ — synced (±%dms) — waiting for a play to be scheduled…",
+        "downloading_assets": "Zone: %@ — downloading show assets (%d/%d)…",
+        "play_starts_in": "Zone: %@ — “%@” starts in %ds. Keep this screen on and CheerApp open.",
+        "play_live": "Zone: %@ — “%@” is live. Keep this screen on and CheerApp open.",
+        "show_ended": "Zone: %@ — that's all for now. Keep CheerApp open in case more is scheduled.",
+        "backgrounded_warning": "CheerApp was in the background — some moments may have been missed. Keep it open.",
+        "error_prefix": "Error: %@",
+        "retry": "Try again",
+        "location_line": "Your spot: %@ (via %@)",
+        "location_line_unknown": "Your spot: unknown — whole-venue moments only",
+        "location_no_zone": "no zone",
+        "location_src_beacon": "beacon",
+        "location_src_qr": "QR scan",
+        "location_src_gps": "GPS",
+        "location_src_seat": "your seat",
+        "seat_button": "My seat",
+        "seat_button_set": "Sec %@ · Row %@ · Seat %@",
+        "seat_title": "My seat",
+        "seat_hint": "Enter the seat on your ticket so CheerApp knows exactly where you are.",
+        "seat_gate": "Gate",
+        "seat_section": "Section",
+        "seat_row": "Row",
+        "seat_seat": "Seat",
+        "seat_save": "Save",
+        "seat_clear": "Clear",
+        "seat_close": "Close",
+        "seat_saving": "Checking your seat…",
+        "seat_recognized": "Seat saved — you're placed in your zone.",
+        "seat_not_recognized": "That seat isn't part of this event's seating map — check your ticket, or clear it.",
+        "seat_offline": "Couldn't reach CheerApp — your seat will be sent when the connection is back.",
+        "sign_in_optional": "Sign in (optional)",
+        "sign_in_title": "Sign in",
+        "sign_in_hint": "Signing in is optional. It lets CheerApp recognise you at every event. Your number is used only to sign you in.",
+        "sign_in_whatsapp": "Continue with WhatsApp",
+        "sign_in_waiting": "Send the pre-filled WhatsApp message, then come back here…",
+        "sign_in_or_code": "Or get a code on WhatsApp",
+        "sign_in_mobile": "Mobile number",
+        "sign_in_send_code": "Send code",
+        "sign_in_code": "6-digit code",
+        "sign_in_verify": "Sign in",
+        "sign_in_expired": "That sign-in attempt expired. Try again.",
+        "signed_in_as": "Signed in as %@",
+        "sign_out": "Sign out",
+    ]
+
+    static let he: [String: String] = [
+        "join_title": "הצטרפות למופע",
+        "join_subtitle": "סרקו את קוד ה-QR של האזור שלכם, או הזינו את מזהה האירוע מקישור ההצטרפות.",
+        "scan_qr": "סריקת קוד QR של האזור",
+        "or": "או",
+        "event_id": "מזהה אירוע",
+        "join_without_zone": "הצטרפות לכל האצטדיון",
+        "server_url": "כתובת השרת",
+        "advanced": "הגדרות שרת",
+        "scan_failed": "לא הצלחנו לקרוא את קוד ה-QR: %@",
+        "qr_not_cheerapp": "קוד ה-QR הזה אינו קוד הצטרפות של CheerApp.",
+        "camera_unavailable": "המצלמה אינה זמינה. אפשרו גישה למצלמה בהגדרות, או הזינו את מזהה האירוע.",
+        "cancel": "ביטול",
+        "leave": "יציאה",
+        "joining_event": "מצטרפים לאירוע…",
+        "joined": "הצטרפת ל-\"%@\" — מסנכרן שעון…",
+        "qr_not_recognized": "קוד ה-QR לא זוהה עבור אירוע זה — ממשיכים ללא אזור.",
+        "synced_waiting_show": "אזור: %@ — סונכרן (±%dms) — ממתין לתזמון מופע…",
+        "downloading_assets": "אזור: %@ — מוריד את קבצי המופע (%d/%d)…",
+        "play_starts_in": "אזור: %@ — ״%@״ יתחיל בעוד %d שניות. השאירו את המסך דלוק ואת CheerApp פתוחה.",
+        "play_live": "אזור: %@ — ״%@״ פעיל עכשיו. השאירו את המסך דלוק ואת CheerApp פתוחה.",
+        "show_ended": "אזור: %@ — זה הכל לעכשיו. השאירו את CheerApp פתוחה למקרה שיתווסף עוד.",
+        "backgrounded_warning": "CheerApp עברה לרקע — ייתכן שהוחמצו כמה רגעים. השאירו אותה פתוחה.",
+        "error_prefix": "שגיאה: %@",
+        "retry": "ניסיון נוסף",
+        "location_line": "המיקום שלך: %@ (לפי %@)",
+        "location_line_unknown": "המיקום שלך: לא ידוע — רק רגעים לכל האצטדיון",
+        "location_no_zone": "ללא אזור",
+        "location_src_beacon": "ביקון",
+        "location_src_qr": "סריקת QR",
+        "location_src_gps": "GPS",
+        "location_src_seat": "המושב שלך",
+        "seat_button": "המושב שלי",
+        "seat_button_set": "יציע %@ · שורה %@ · כיסא %@",
+        "seat_title": "המושב שלי",
+        "seat_hint": "הזינו את המושב שעל הכרטיס כדי ש-CheerApp תדע בדיוק איפה אתם.",
+        "seat_gate": "שער",
+        "seat_section": "יציע",
+        "seat_row": "שורה",
+        "seat_seat": "כיסא",
+        "seat_save": "שמירה",
+        "seat_clear": "ניקוי",
+        "seat_close": "סגירה",
+        "seat_saving": "בודק את המושב…",
+        "seat_recognized": "המושב נשמר — שובצתם לאזור שלכם.",
+        "seat_not_recognized": "המושב הזה לא קיים במפת המושבים של האירוע — בדקו את הכרטיס או נקו אותו.",
+        "seat_offline": "אין חיבור ל-CheerApp — המושב יישלח כשהחיבור יחזור.",
+        "sign_in_optional": "כניסה (לא חובה)",
+        "sign_in_title": "כניסה",
+        "sign_in_hint": "הכניסה אינה חובה. היא מאפשרת ל-CheerApp לזהות אתכם בכל אירוע. המספר משמש רק לכניסה.",
+        "sign_in_whatsapp": "המשך עם WhatsApp",
+        "sign_in_waiting": "שלחו את הודעת הוואטסאפ המוכנה וחזרו לכאן…",
+        "sign_in_or_code": "או קבלו קוד בוואטסאפ",
+        "sign_in_mobile": "מספר נייד",
+        "sign_in_send_code": "שליחת קוד",
+        "sign_in_code": "קוד בן 6 ספרות",
+        "sign_in_verify": "כניסה",
+        "sign_in_expired": "ניסיון הכניסה פג. נסו שוב.",
+        "signed_in_as": "מחובר/ת כ-%@",
+        "sign_out": "יציאה",
+    ]
+}

@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CheerApp — Admin</title>
+  <style>
+    :root {
+      --bg: #0b0d10; --panel: #14181d; --panel-2: #1b2027; --line: #262c35;
+      --text: #e8ecf1; --muted: #8b95a3; --accent: #2ee66b; --accent-ink: #04140a;
+      --live: #2ee66b; --scheduled: #4ea1ff; --draft: #a0a8b4; --ended: #6b7380; --danger: #ff6b6b;
+      font: 14px/1.45 -apple-system, system-ui, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: var(--bg); color: var(--text); }
+    button, input { font: inherit; color: inherit; }
+    header {
+      position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px;
+      padding: 14px 24px; background: rgba(11,13,16,0.92); border-bottom: 1px solid var(--line);
+      backdrop-filter: blur(6px);
+    }
+    header h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: .2px; }
+    header h1 span { color: var(--accent); }
+    #updated { color: var(--muted); font-size: 12px; margin-inline-start: auto; }
+    .btn {
+      border: 1px solid var(--line); background: var(--panel-2); border-radius: 8px;
+      padding: 7px 14px; cursor: pointer;
+    }
+    a.btn { color: inherit; text-decoration: none; display: inline-block; }
+    .btn:hover { border-color: #3a4350; }
+    .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+    .btn.small { padding: 3px 9px; font-size: 12px; }
+    #langSwitch { display: flex; gap: 4px; }
+    #langSwitch button { padding: 4px 9px; border-radius: 6px; border: 1px solid var(--line); background: transparent; cursor: pointer; font-size: 12px; }
+    #langSwitch button[aria-pressed="true"] { background: var(--text); color: var(--bg); }
+    main { padding: 20px 24px 48px; max-width: 1280px; margin: 0 auto; }
+    #error { display: none; margin-bottom: 16px; padding: 10px 14px; border-radius: 8px; background: #3a1717; color: #ffd0d0; border: 1px solid #5a2323; }
+    .tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+    .tile .label { color: var(--muted); font-size: 12px; }
+    .tile .value { font-size: 26px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .tile.live .value { color: var(--live); }
+    .toolbar { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+    .toolbar button { border: 1px solid var(--line); background: transparent; border-radius: 999px; padding: 4px 12px; cursor: pointer; color: var(--muted); }
+    .toolbar button[aria-pressed="true"] { color: var(--text); background: var(--panel-2); border-color: #3a4350; }
+    table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+    th, td { text-align: start; padding: 11px 14px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+    th { color: var(--muted); font-weight: 500; font-size: 12px; background: var(--panel-2); }
+    tbody tr { cursor: pointer; }
+    tbody tr:hover { background: #181d23; }
+    tbody tr:last-child td { border-bottom: none; }
+    td.num { font-variant-numeric: tabular-nums; }
+    .sub { color: var(--muted); font-size: 12px; }
+    .badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid currentColor; }
+    .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    .badge.live { color: var(--live); } .badge.live::before { animation: pulse 1.2s infinite; }
+    .badge.scheduled { color: var(--scheduled); } .badge.draft { color: var(--draft); } .badge.ended { color: var(--ended); }
+    @keyframes pulse { 50% { opacity: .25; } }
+    .empty { padding: 40px; text-align: center; color: var(--muted); }
+    /* Sign-in */
+    #login { position: fixed; inset: 0; z-index: 20; background: var(--bg); display: none; align-items: center; justify-content: center; padding: 24px; }
+    body.signed-out #login { display: flex; }
+    body.signed-out header nav, body.signed-out main, body.signed-out #account { visibility: hidden; }
+    #login .card { width: min(420px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px; }
+    #login h2 { margin: 0 0 6px; font-size: 22px; }
+    #login p { color: var(--muted); margin: 0 0 20px; }
+    #login .btn { width: 100%; padding: 11px 14px; margin-top: 8px; }
+    #login input { width: 100%; margin-top: 8px; }
+    #login .or { text-align: center; color: var(--muted); margin: 16px 0 4px; font-size: 12px; }
+    #login .msg { margin-top: 12px; min-height: 1.4em; font-size: 13px; }
+    #login .msg.err { color: var(--danger); }
+    #login .waiting { color: var(--accent); }
+    #account { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+    /* Drawer + modal */
+    .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 5; display: none; }
+    .overlay.open { display: block; }
+    .drawer {
+      position: fixed; top: 0; bottom: 0; inset-inline-end: 0; width: min(560px, 100%); z-index: 6;
+      background: var(--panel); border-inline-start: 1px solid var(--line); overflow-y: auto;
+      transform: translateX(100%); transition: transform .18s ease; padding: 22px 24px;
+    }
+    [dir="rtl"] .drawer { transform: translateX(-100%); }
+    .drawer.open { transform: none !important; }
+    .drawer h2 { margin: 0 0 2px; font-size: 19px; }
+    .drawer h3 { margin: 22px 0 8px; font-size: 13px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .5px; }
+    .drawer .close { float: inline-end; }
+    dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 12px 0 0; }
+    dl.kv dt { color: var(--muted); } dl.kv dd { margin: 0; }
+    .zone { background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; }
+    .zone .row { display: flex; align-items: center; gap: 8px; }
+    .zone .row strong { flex: 1; }
+    .zone code { display: block; margin-top: 6px; font-size: 12px; color: var(--muted); word-break: break-all; direction: ltr; text-align: left; }
+    .modal {
+      position: fixed; z-index: 6; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      width: min(520px, calc(100% - 32px)); max-height: calc(100% - 48px); overflow-y: auto;
+      background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 22px 24px; display: none;
+    }
+    .modal.open { display: block; }
+    .modal h2 { margin: 0 0 16px; font-size: 18px; }
+    label.field { display: block; margin-bottom: 12px; }
+    label.field span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+    input[type=text], input[type=datetime-local] {
+      width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg);
+    }
+    input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+    .zoneRow { display: grid; grid-template-columns: 1fr 120px auto; gap: 6px; margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px dashed var(--line); }
+    .zoneRow .geo { grid-column: 1 / -1; }
+    details.loc { margin: 4px 0 12px; } details.loc summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-bottom: 8px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 110px; gap: 8px; }
+    .bar { height: 8px; border-radius: 4px; background: var(--panel-2); overflow: hidden; display: flex; margin-top: 6px; }
+    .bar span { display: block; height: 100%; }
+    .src-seat { background: #ff9f43; } .src-beacon { background: #b07cff; } .src-qr { background: var(--accent); } .src-gps { background: #4ea1ff; } .src-none { background: #6b7380; }
+    .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin: 6px 0; }
+    .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-inline-end: 5px; vertical-align: middle; }
+    svg.map { width: 100%; height: 260px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; margin-top: 8px; direction: ltr; }
+    .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+    #formError, .formError { color: var(--danger); font-size: 13px; min-height: 1em; margin-top: 6px; white-space: pre-wrap; }
+    nav.tabs { display: flex; gap: 4px; margin-inline-start: 18px; }
+    nav.tabs button { border: none; background: transparent; color: var(--muted); padding: 6px 12px; border-radius: 8px; cursor: pointer; font-weight: 500; }
+    nav.tabs button[aria-selected="true"] { color: var(--text); background: var(--panel-2); }
+    .view[hidden] { display: none; }
+    .sectionHead { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+    .sectionHead h2 { margin: 0; font-size: 16px; flex: 1; }
+    select, textarea { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: inherit; font: inherit; }
+    textarea.json { font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; min-height: 280px; direction: ltr; text-align: left; }
+    .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .chip { display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); font-size: 11px; color: var(--muted); margin: 1px 2px; }
+    .modal.wide { width: min(760px, calc(100% - 32px)); }
+    .sched { display: grid; grid-template-columns: 1fr 190px auto; gap: 8px; margin-top: 8px; }
+    .modal { z-index: 7; }
+    @media (max-width: 760px) {
+      .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .hide-sm { display: none; }
+      header { padding: 12px 14px; } main { padding: 14px; }
+    }
+  </style>
+</head>
+<body class="signed-out">
+  <!-- Sign-in: WhatsApp pairing (default) or mobile number + code sent over WhatsApp -->
+  <div id="login">
+    <div class="card">
+      <h2 data-i18n="authTitle">Sign in to CheerApp Admin</h2>
+      <p data-i18n="authSubtitle">Sign in with the WhatsApp number registered as an admin.</p>
+      <button class="btn primary" id="waBtn" type="button" data-i18n="authWhatsApp">Continue with WhatsApp</button>
+      <div class="msg waiting" id="waStatus"></div>
+      <div class="or" data-i18n="authOrCode">or get a code on WhatsApp</div>
+      <form id="codeForm" autocomplete="off">
+        <input name="mobile" type="tel" inputmode="tel" data-i18n-placeholder="authMobile" placeholder="Mobile number" required />
+        <button class="btn" type="submit" id="sendCodeBtn" data-i18n="authSendCode">Send code</button>
+        <div id="codeStep" hidden>
+          <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="64" data-i18n-placeholder="authCode" placeholder="6-digit code" />
+          <button class="btn primary" type="button" id="verifyBtn" data-i18n="authVerify">Sign in</button>
+        </div>
+      </form>
+      <div class="msg err" id="loginError"></div>
+    </div>
+  </div>
+
+  <header>
+    <h1><span>●</span> <span data-i18n="adminTitle" style="color:inherit">CheerApp Admin</span></h1>
+    <nav class="tabs" role="tablist">
+      <button type="button" role="tab" data-view="events" aria-selected="true" data-i18n="adminTabEvents">Events</button>
+      <button type="button" role="tab" data-view="plays" aria-selected="false" data-i18n="adminTabPlays">Plays</button>
+      <button type="button" role="tab" data-view="clients" aria-selected="false" data-i18n="adminTabClients">Clients</button>
+      <button type="button" role="tab" data-view="admins" aria-selected="false" data-i18n="adminTabAdmins">Admins</button>
+    </nav>
+    <span id="updated"></span>
+    <div id="account"><span id="accountName"></span><button class="btn small" id="signOutBtn" data-i18n="authSignOut">Sign out</button></div>
+    <div id="langSwitch">
+      <button type="button" data-lang="en">EN</button>
+      <button type="button" data-lang="he">עב</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="error"></div>
+
+    <!-- Events -->
+    <section class="view" id="view-events">
+      <section class="tiles">
+        <div class="tile"><div class="label" data-i18n="adminTileEvents">Events</div><div class="value" id="tileEvents">–</div></div>
+        <div class="tile live"><div class="label" data-i18n="adminTileLive">Live now</div><div class="value" id="tileLive">–</div></div>
+        <div class="tile"><div class="label" data-i18n="adminTileUsers">Users</div><div class="value" id="tileUsers">–</div></div>
+        <div class="tile"><div class="label" data-i18n="adminTileDevices">Devices connected</div><div class="value" id="tileDevices">–</div></div>
+        <div class="tile"><div class="label" data-i18n="adminTileLocated">Located</div><div class="value" id="tileLocated">–</div></div>
+      </section>
+      <div class="sectionHead">
+        <div class="toolbar" id="filters" style="margin:0;flex:1">
+          <button type="button" data-filter="all" aria-pressed="true" data-i18n="adminFilterAll">All</button>
+          <button type="button" data-filter="live" data-i18n="statusLive">Live</button>
+          <button type="button" data-filter="scheduled" data-i18n="statusScheduled">Scheduled</button>
+          <button type="button" data-filter="draft" data-i18n="statusDraft">Draft</button>
+          <button type="button" data-filter="ended" data-i18n="statusEnded">Ended</button>
+        </div>
+        <button class="btn primary" id="newEventBtn" data-i18n="adminNewEvent">New event</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th data-i18n="adminColEvent">Event</th>
+            <th class="hide-sm" data-i18n="adminColType">Type</th>
+            <th data-i18n="adminColStart">Start</th>
+            <th data-i18n="adminColStatus">Status</th>
+            <th class="hide-sm" data-i18n="adminColProgram">Program</th>
+            <th data-i18n="adminColUsers">Users</th>
+            <th class="hide-sm" data-i18n="adminColDevices">Devices</th>
+            <th class="hide-sm" data-i18n="adminColLocated">Located</th>
+          </tr>
+        </thead>
+        <tbody id="rows"><tr><td colspan="8" class="empty" data-i18n="loading">Loading…</td></tr></tbody>
+      </table>
+    </section>
+
+    <!-- Plays -->
+    <section class="view" id="view-plays" hidden>
+      <div class="sectionHead">
+        <h2 data-i18n="adminPlaysTitle">Play library</h2>
+        <button class="btn primary" id="newPlayBtn" data-i18n="adminNewPlay">New play</button>
+      </div>
+      <p class="sub" data-i18n="adminPlaysHint">A play is a reusable set of actions. Schedule it in any number of events from the event's Program section.</p>
+      <table>
+        <thead>
+          <tr>
+            <th data-i18n="adminColPlay">Play</th>
+            <th class="hide-sm" data-i18n="adminColClient">Client</th>
+            <th data-i18n="adminColActions">Actions</th>
+            <th class="hide-sm" data-i18n="adminColDuration">Length</th>
+            <th data-i18n="adminColUsedBy">Used by</th>
+          </tr>
+        </thead>
+        <tbody id="playRows"></tbody>
+      </table>
+    </section>
+
+    <!-- Clients -->
+    <section class="view" id="view-admins" hidden>
+      <div class="sectionHead">
+        <h2 data-i18n="adminAdminsTitle">Admins</h2>
+      </div>
+      <form id="addAdminForm" class="inlineForm" autocomplete="off" style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+        <input name="mobile" type="tel" required data-i18n-placeholder="authMobile" placeholder="Mobile number" />
+        <input name="name" data-i18n-placeholder="adminAdminName" placeholder="Name" />
+        <button class="btn primary" type="submit" data-i18n="adminAddAdmin">Add admin</button>
+        <span class="msg err" id="adminsError" style="color:var(--danger)"></span>
+      </form>
+      <table>
+        <thead><tr><th data-i18n="adminAdminName">Name</th><th data-i18n="authMobile">Mobile number</th><th></th></tr></thead>
+        <tbody id="adminRows"></tbody>
+      </table>
+    </section>
+
+    <section class="view" id="view-clients" hidden>
+      <div class="sectionHead">
+        <h2 data-i18n="adminClientsTitle">Clients</h2>
+        <button class="btn primary" id="newClientBtn" data-i18n="adminNewClient">New client</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th data-i18n="adminColClient">Client</th>
+            <th data-i18n="adminColType">Type</th>
+            <th data-i18n="adminColEvents">Events</th>
+            <th data-i18n="adminColPlays">Plays</th>
+          </tr>
+        </thead>
+        <tbody id="clientRows"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <div class="overlay" id="overlay"></div>
+  <aside class="drawer" id="drawer" aria-hidden="true"></aside>
+
+  <!-- New event -->
+  <form class="modal" id="newEventModal" autocomplete="off">
+    <h2 data-i18n="adminNewEvent">New event</h2>
+    <label class="field"><span data-i18n="adminFieldClient">Client</span><select name="clientId" required></select></label>
+    <label class="field"><span data-i18n="adminFieldName">Event name</span><input type="text" name="name" required maxlength="120" /></label>
+    <div class="grid2" style="grid-template-columns:1fr 1fr">
+      <label class="field"><span data-i18n="adminFieldEventType">Event type</span><select name="eventType" required></select></label>
+      <label class="field"><span data-i18n="adminFieldDefaultUserType">Default user type</span><select name="defaultUserType" required></select></label>
+    </div>
+    <label class="field"><span data-i18n="adminFieldVenue">Venue</span><input type="text" name="venue" required maxlength="120" /></label>
+    <label class="field"><span data-i18n="adminFieldStart">Start time (your local time)</span><input type="datetime-local" name="start" required /></label>
+    <details class="loc">
+      <summary data-i18n="adminLocationOptional">Location settings (optional — beacons &amp; GPS)</summary>
+      <label class="field"><span data-i18n="adminFieldBeaconUuid">Beacon UUID (all beacons at this venue)</span><input type="text" name="beaconUuid" placeholder="f7826da6-4fa2-4e98-8024-bc5b71e0893e" /></label>
+      <div class="grid2">
+        <label class="field"><span data-i18n="adminFieldVenueCenter">Venue center (lat, lng)</span><input type="text" name="venueCenter" placeholder="32.0725, 34.7746" /></label>
+        <label class="field"><span data-i18n="adminFieldVenueRadius">Radius (m)</span><input type="text" name="venueRadius" inputmode="numeric" placeholder="300" /></label>
+      </div>
+    </details>
+    <div class="field">
+      <span class="sub" data-i18n="adminFieldZones">Zones (one QR code is generated per zone)</span>
+      <div id="zoneRows" style="margin-top:6px"></div>
+      <button type="button" class="btn small" id="addZoneBtn" data-i18n="adminAddZone">+ Add zone</button>
+    </div>
+    <div id="formError"></div>
+    <div class="actions">
+      <button type="button" class="btn" data-close data-i18n="adminCancel">Cancel</button>
+      <button type="submit" class="btn primary" data-i18n="adminCreate">Create event</button>
+    </div>
+  </form>
+
+  <!-- New client -->
+  <form class="modal" id="clientModal" autocomplete="off">
+    <h2 data-i18n="adminNewClient">New client</h2>
+    <label class="field"><span data-i18n="adminFieldClientName">Name</span><input type="text" name="name" required maxlength="120" /></label>
+    <label class="field"><span data-i18n="adminFieldClientType">Client type</span><select name="clientType" required></select></label>
+    <div class="formError" id="clientError"></div>
+    <div class="actions">
+      <button type="button" class="btn" data-close data-i18n="adminCancel">Cancel</button>
+      <button type="submit" class="btn primary" data-i18n="adminSave">Save</button>
+    </div>
+  </form>
+
+  <!-- New / edit play -->
+  <form class="modal wide" id="playModal" autocomplete="off">
+    <h2 id="playModalTitle" data-i18n="adminNewPlay">New play</h2>
+    <div class="grid2" style="grid-template-columns:1fr 1fr">
+      <label class="field"><span data-i18n="adminFieldClient">Client</span><select name="clientId" required></select></label>
+      <label class="field"><span data-i18n="adminFieldPlayName">Play name</span><input type="text" name="name" required maxlength="120" /></label>
+    </div>
+    <label class="field"><span data-i18n="adminFieldDescription">Description</span><input type="text" name="description" maxlength="1000" /></label>
+    <label class="field"><span data-i18n="adminFieldPlayJson">Assets &amp; actions (JSON)</span><textarea class="json" name="json" spellcheck="false"></textarea></label>
+    <p class="sub" data-i18n="adminPlayJsonHint">Action types: flash {frequencyHz}, screen_paint {hex}, photo {assetId}, audio {assetId, volume?}, video {assetId}. zones: ["ALL"] or zone ids — every event that schedules the play must have them.</p>
+    <div class="formError" id="playError"></div>
+    <div class="actions">
+      <button type="button" class="btn" id="deletePlayBtn" style="margin-inline-end:auto" data-i18n="adminDelete">Delete</button>
+      <button type="button" class="btn" data-close data-i18n="adminCancel">Cancel</button>
+      <button type="submit" class="btn primary" data-i18n="adminSave">Save</button>
+    </div>
+  </form>
+
+  <script type="module" src="./src/admin.js"></script>
+</body>
+</html>

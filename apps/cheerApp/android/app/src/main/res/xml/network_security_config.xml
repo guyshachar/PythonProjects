@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The backend has no deployed HTTPS host yet, so dev servers are plain HTTP. Cleartext is
+     allowed everywhere for now because the server URL is user-editable (a Mac's LAN IP for a
+     physical phone). Restrict this to HTTPS once a real backend host exists. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

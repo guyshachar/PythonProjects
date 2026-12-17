@@ -1,91 +1,124 @@
-"""Async repository — Postgres-backed replacement for the old in-memory
-store.py. One function per operation main.py needs; each takes the
-request's AsyncSession (see app/db.py's get_session dependency) and
-returns/accepts the Pydantic models from app/models.py, never the ORM
-rows directly, so main.py stays storage-agnostic.
+"""Async repository — one function per operation main.py needs. Each takes the
+request's AsyncSession (app/db.py's get_session) and accepts/returns the
+Pydantic models from app/models.py, never ORM rows (except the event-user row,
+which the location fusion reads field by field), so main.py stays
+storage-agnostic.
 """
 from __future__ import annotations
 
-from sqlalchemy import select
+from datetime import datetime
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.db_models import AssetORM, CueORM, EventORM, ShowORM, ZoneORM
-from app.models import Asset, Cue, Event, Show, Zone
+from app.db_models import (
+    ClientORM,
+    EventORM,
+    EventPlayORM,
+    EventUserORM,
+    PlayActionORM,
+    PlayAssetORM,
+    PlayORM,
+    ZoneORM,
+)
+from app.models import (
+    Action,
+    Asset,
+    Client,
+    Event,
+    EventPlay,
+    Play,
+    ScheduledPlay,
+    SeatRange,
+    Zone,
+)
 
 
-class EventAlreadyExists(Exception):
+class AlreadyExists(Exception):
     pass
 
+
+# --- Clients -----------------------------------------------------------------
+
+async def put_client(session: AsyncSession, client: Client) -> Client:
+    session.add(ClientORM(client_id=client.clientId, name=client.name, client_type=client.clientType, created_at=client.createdAt))
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise AlreadyExists(client.clientId) from exc
+    return client
+
+
+async def get_client(session: AsyncSession, client_id: str) -> Client | None:
+    orm = await session.get(ClientORM, client_id)
+    return _client_from_orm(orm) if orm else None
+
+
+async def list_clients(session: AsyncSession) -> list[Client]:
+    rows = (await session.execute(select(ClientORM).order_by(ClientORM.name))).scalars().all()
+    return [_client_from_orm(c) for c in rows]
+
+
+def _client_from_orm(orm: ClientORM) -> Client:
+    return Client(clientId=orm.client_id, name=orm.name, clientType=orm.client_type, createdAt=orm.created_at)
+
+
+# --- Events ------------------------------------------------------------------
 
 async def put_event(session: AsyncSession, event: Event) -> Event:
     orm = EventORM(
         event_id=event.eventId,
+        client_id=event.clientId,
+        event_type=event.eventType,
         name=event.name,
         venue=event.venue,
         start_time_utc=event.startTimeUtc,
+        default_user_type=event.defaultUserType,
         created_at=event.createdAt,
-        zones=[ZoneORM(event_id=event.eventId, zone_id=z.zoneId, label=z.label, qr_token=z.qrToken) for z in event.zones],
+        beacon_uuid=event.beaconUuid,
+        venue_lat=event.venueLat,
+        venue_lng=event.venueLng,
+        venue_radius_m=event.venueRadiusM,
+        zones=[
+            ZoneORM(
+                event_id=event.eventId,
+                zone_id=z.zoneId,
+                label=z.label,
+                qr_token=z.qrToken,
+                beacon_majors=list(z.beaconMajors),
+                geofence=[list(p) for p in z.geofence] if z.geofence else None,
+                seat_ranges=[r.model_dump(exclude_none=True) for r in z.seats],
+            )
+            for z in event.zones
+        ],
     )
     session.add(orm)
     try:
         await session.commit()
     except IntegrityError as exc:
         await session.rollback()
-        raise EventAlreadyExists(event.eventId) from exc
+        raise AlreadyExists(event.eventId) from exc
     return event
 
 
 async def get_event(session: AsyncSession, event_id: str) -> Event | None:
     orm = await session.get(EventORM, event_id, options=[selectinload(EventORM.zones)])
-    if orm is None:
-        return None
-    return _event_from_orm(orm)
+    return _event_from_orm(orm) if orm else None
 
 
-async def put_show(session: AsyncSession, show: Show) -> Show:
-    """Appends a new show row — publishing never overwrites history, see
-    app/db_models.py's ShowORM docstring. get_show() returns the latest.
-    """
-    orm = ShowORM(
-        show_id=show.showId,
-        event_id=show.eventId,
-        schema_version=show.schemaVersion,
-        start_at_utc=show.startAtUtc,
-        created_at=show.createdAt,
-        assets=[
-            AssetORM(asset_id=a.assetId, type=a.type, url=a.url, sha256=a.sha256) for a in show.assets
-        ],
-        cues=[
-            CueORM(
-                cue_id=c.id,
-                offset_ms=c.offsetMs,
-                duration_ms=c.durationMs,
-                type=c.type,
-                params=c.params,
-                zones=c.zones,
-            )
-            for c in show.cues
-        ],
-    )
-    session.add(orm)
-    await session.commit()
-    return show
-
-
-async def get_show(session: AsyncSession, event_id: str) -> Show | None:
-    stmt = (
-        select(ShowORM)
-        .where(ShowORM.event_id == event_id)
-        .order_by(ShowORM.id.desc())
-        .limit(1)
-        .options(selectinload(ShowORM.assets), selectinload(ShowORM.cues))
-    )
-    orm = (await session.execute(stmt)).scalar_one_or_none()
-    if orm is None:
-        return None
-    return _show_from_orm(orm)
+async def list_events(session: AsyncSession) -> list[tuple[Event, Client]]:
+    rows = (
+        await session.execute(
+            select(EventORM)
+            .order_by(EventORM.start_time_utc.desc())
+            .options(selectinload(EventORM.zones), selectinload(EventORM.client))
+        )
+    ).scalars().all()
+    return [(_event_from_orm(e), _client_from_orm(e.client)) for e in rows]
 
 
 async def resolve_qr_token(session: AsyncSession, event_id: str, qr_token: str) -> str | None:
@@ -96,24 +129,234 @@ async def resolve_qr_token(session: AsyncSession, event_id: str, qr_token: str) 
 def _event_from_orm(orm: EventORM) -> Event:
     return Event(
         eventId=orm.event_id,
+        clientId=orm.client_id,
+        eventType=orm.event_type,
         name=orm.name,
         venue=orm.venue,
         startTimeUtc=orm.start_time_utc,
+        defaultUserType=orm.default_user_type,
         createdAt=orm.created_at,
-        zones=[Zone(zoneId=z.zone_id, label=z.label, qrToken=z.qr_token) for z in orm.zones],
-    )
-
-
-def _show_from_orm(orm: ShowORM) -> Show:
-    return Show(
-        schemaVersion=orm.schema_version,
-        showId=orm.show_id,
-        eventId=orm.event_id,
-        startAtUtc=orm.start_at_utc,
-        createdAt=orm.created_at,
-        assets=[Asset(assetId=a.asset_id, type=a.type, url=a.url, sha256=a.sha256) for a in orm.assets],
-        cues=[
-            Cue(id=c.cue_id, offsetMs=c.offset_ms, durationMs=c.duration_ms, type=c.type, params=c.params, zones=c.zones)
-            for c in orm.cues
+        beaconUuid=orm.beacon_uuid,
+        venueLat=orm.venue_lat,
+        venueLng=orm.venue_lng,
+        venueRadiusM=orm.venue_radius_m,
+        zones=[
+            Zone(
+                zoneId=z.zone_id,
+                label=z.label,
+                qrToken=z.qr_token,
+                beaconMajors=z.beacon_majors or [],
+                geofence=[tuple(p) for p in z.geofence] if z.geofence else None,
+                seats=[SeatRange(**r) for r in (z.seat_ranges or [])],
+            )
+            for z in orm.zones
         ],
     )
+
+
+# --- Plays -------------------------------------------------------------------
+
+def _play_children(play: Play) -> tuple[list[PlayAssetORM], list[PlayActionORM]]:
+    assets = [PlayAssetORM(asset_id=a.assetId, type=a.type, url=a.url, sha256=a.sha256) for a in play.assets]
+    actions = [
+        PlayActionORM(
+            action_id=a.id, offset_ms=a.offsetMs, duration_ms=a.durationMs, type=a.type, params=a.params, zones=a.zones
+        )
+        for a in play.actions
+    ]
+    return assets, actions
+
+
+async def put_play(session: AsyncSession, play: Play) -> Play:
+    assets, actions = _play_children(play)
+    session.add(
+        PlayORM(
+            play_id=play.playId,
+            client_id=play.clientId,
+            name=play.name,
+            description=play.description,
+            schema_version=play.schemaVersion,
+            created_at=play.createdAt,
+            updated_at=play.updatedAt,
+            assets=assets,
+            actions=actions,
+        )
+    )
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise AlreadyExists(play.playId) from exc
+    return play
+
+
+async def replace_play(session: AsyncSession, play: Play) -> Play:
+    """Replaces name/description/assets/actions in place (keeps id, owner, createdAt)."""
+    orm = await _load_play(session, play.playId)
+    orm.name = play.name
+    orm.description = play.description
+    orm.updated_at = play.updatedAt
+    orm.assets, orm.actions = [], []
+    await session.flush()  # delete old children before inserting rows with the same keys
+    orm.assets, orm.actions = _play_children(play)
+    await session.commit()
+    return _play_from_orm(orm)
+
+
+async def get_play(session: AsyncSession, play_id: str) -> Play | None:
+    orm = await _load_play(session, play_id)
+    return _play_from_orm(orm) if orm else None
+
+
+async def list_plays(session: AsyncSession, client_id: str | None = None) -> list[Play]:
+    stmt = select(PlayORM).options(selectinload(PlayORM.assets), selectinload(PlayORM.actions)).order_by(PlayORM.name)
+    if client_id:
+        stmt = stmt.where(PlayORM.client_id == client_id)
+    return [_play_from_orm(p) for p in (await session.execute(stmt)).scalars().all()]
+
+
+async def events_using_plays(session: AsyncSession) -> dict[str, list[str]]:
+    rows = (await session.execute(select(EventPlayORM.play_id, EventPlayORM.event_id).distinct())).all()
+    out: dict[str, list[str]] = {}
+    for play_id, event_id in rows:
+        out.setdefault(play_id, []).append(event_id)
+    return out
+
+
+async def delete_play(session: AsyncSession, play_id: str) -> bool:
+    res = await session.execute(delete(PlayORM).where(PlayORM.play_id == play_id))
+    await session.commit()
+    return res.rowcount > 0
+
+
+async def _load_play(session: AsyncSession, play_id: str) -> PlayORM | None:
+    return await session.get(PlayORM, play_id, options=[selectinload(PlayORM.assets), selectinload(PlayORM.actions)])
+
+
+def _play_from_orm(orm: PlayORM) -> Play:
+    return Play(
+        schemaVersion=orm.schema_version,
+        playId=orm.play_id,
+        clientId=orm.client_id,
+        name=orm.name,
+        description=orm.description,
+        createdAt=orm.created_at,
+        updatedAt=orm.updated_at,
+        assets=[Asset(assetId=a.asset_id, type=a.type, url=a.url, sha256=a.sha256) for a in orm.assets],
+        actions=[
+            Action(id=a.action_id, offsetMs=a.offset_ms, durationMs=a.duration_ms, type=a.type, params=a.params, zones=a.zones)
+            for a in orm.actions
+        ],
+    )
+
+
+# --- Event program (scheduled plays) -------------------------------------------
+
+async def schedule_play(session: AsyncSession, ep: EventPlay, created_at: datetime) -> EventPlay:
+    session.add(
+        EventPlayORM(
+            schedule_id=ep.scheduleId, event_id=ep.eventId, play_id=ep.playId, start_at_utc=ep.startAtUtc, created_at=created_at
+        )
+    )
+    await session.commit()
+    return ep
+
+
+async def unschedule_play(session: AsyncSession, event_id: str, schedule_id: str) -> bool:
+    res = await session.execute(
+        delete(EventPlayORM).where(EventPlayORM.event_id == event_id, EventPlayORM.schedule_id == schedule_id)
+    )
+    await session.commit()
+    return res.rowcount > 0
+
+
+async def get_program(session: AsyncSession, event_id: str) -> list[ScheduledPlay]:
+    return (await get_programs(session, [event_id])).get(event_id, [])
+
+
+async def get_programs(session: AsyncSession, event_ids: list[str] | None = None) -> dict[str, list[ScheduledPlay]]:
+    """Scheduled plays per event, in start order — one query for all events."""
+    stmt = (
+        select(EventPlayORM)
+        .order_by(EventPlayORM.start_at_utc)
+        .options(
+            selectinload(EventPlayORM.play).selectinload(PlayORM.assets),
+            selectinload(EventPlayORM.play).selectinload(PlayORM.actions),
+        )
+    )
+    if event_ids is not None:
+        stmt = stmt.where(EventPlayORM.event_id.in_(event_ids))
+    out: dict[str, list[ScheduledPlay]] = {}
+    for ep in (await session.execute(stmt)).scalars().all():
+        out.setdefault(ep.event_id, []).append(
+            ScheduledPlay(scheduleId=ep.schedule_id, startAtUtc=ep.start_at_utc, play=_play_from_orm(ep.play))
+        )
+    return out
+
+
+async def events_scheduling(session: AsyncSession, play_id: str) -> list[Event]:
+    stmt = (
+        select(EventORM)
+        .where(EventORM.event_id.in_(select(EventPlayORM.event_id).where(EventPlayORM.play_id == play_id)))
+        .options(selectinload(EventORM.zones))
+    )
+    return [_event_from_orm(e) for e in (await session.execute(stmt)).scalars().all()]
+
+
+# --- Event users (participants + latest location) -------------------------------
+
+async def get_event_user(session: AsyncSession, event_id: str, user_id: str) -> EventUserORM | None:
+    return await session.get(EventUserORM, (event_id, user_id))
+
+
+async def upsert_event_user(session: AsyncSession, values: dict, *, insert_only: tuple[str, ...] = ()) -> None:
+    """Insert or update a participant row. Columns named in insert_only (e.g.
+    joined_at) are written on insert but never overwritten."""
+    stmt = pg_insert(EventUserORM).values(**values)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[EventUserORM.event_id, EventUserORM.user_id],
+        set_={k: stmt.excluded[k] for k in values if k not in ("event_id", "user_id", *insert_only)},
+    )
+    await session.execute(stmt)
+    await session.commit()
+
+
+async def active_located_users(session: AsyncSession, event_id: str, since: datetime) -> list[EventUserORM]:
+    stmt = select(EventUserORM).where(EventUserORM.event_id == event_id, EventUserORM.located_at >= since)
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def user_counts(session: AsyncSession, located_since: datetime) -> dict[str, dict]:
+    """Per event: {"byType": {userType: n}, "located": n}."""
+    out: dict[str, dict] = {}
+    for event_id, user_type, n in (
+        await session.execute(
+            select(EventUserORM.event_id, EventUserORM.user_type, func.count()).group_by(
+                EventUserORM.event_id, EventUserORM.user_type
+            )
+        )
+    ).all():
+        out.setdefault(event_id, {"byType": {}, "located": 0})["byType"][user_type] = n
+    for event_id, n in (
+        await session.execute(
+            select(EventUserORM.event_id, func.count())
+            .where(EventUserORM.located_at >= located_since)
+            .group_by(EventUserORM.event_id)
+        )
+    ).all():
+        out.setdefault(event_id, {"byType": {}, "located": 0})["located"] = n
+    return out
+
+
+async def users_by_type(session: AsyncSession, event_id: str) -> dict[str, int]:
+    rows = (
+        await session.execute(
+            select(EventUserORM.user_type, func.count()).where(EventUserORM.event_id == event_id).group_by(EventUserORM.user_type)
+        )
+    ).all()
+    return {t: n for t, n in rows}
+
+
+async def purge_stale_users(session: AsyncSession, older_than: datetime) -> None:
+    await session.execute(delete(EventUserORM).where(EventUserORM.updated_at < older_than))
+    await session.commit()

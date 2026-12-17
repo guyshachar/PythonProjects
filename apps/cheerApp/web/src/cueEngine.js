@@ -1,7 +1,7 @@
 /**
  * Schedules and fires a Show's cues against a synced clock.
  * See cheerApp/docs/SYNC_DESIGN.md §3 for the two-stage scheduling design
- * this implements, and cheerApp/docs/SHOW_FORMAT.md for the cue shape.
+ * this implements, and cheerApp/docs/PLAY_FORMAT.md for the cue shape.
  *
  * Web has no torch/flashlight API (docs/ARCHITECTURE.md §5) — "flash"
  * renders as a full-screen strobe here, not a camera LED.
@@ -14,7 +14,7 @@ export class CueEngine {
   /**
    * @param {{startAtUtc: string, cues: object[]}} show
    * @param {import('./timeSync.js').TimeSync} timeSync
-   * @param {{zoneId: string, renderers: Record<string, (cue: object) => (void|(() => void))>, onVisibilityChange?: (hidden: boolean) => void}} opts
+   * @param {{zoneId: string | (() => string), renderers: Record<string, (cue: object) => (void|(() => void))>, onVisibilityChange?: (hidden: boolean) => void}} opts
    *   `renderers` may return a cleanup fn to let stop() cut off an in-flight
    *   effect. `onVisibilityChange` fires when the tab is backgrounded/
    *   foregrounded (SYNC_DESIGN.md §6) — wire it to a "bring CheerApp to the
@@ -24,12 +24,15 @@ export class CueEngine {
   constructor(show, timeSync, { zoneId, renderers, onVisibilityChange } = {}) {
     this.startAtMs = Date.parse(show.startAtUtc);
     this.timeSync = timeSync;
-    this.zoneId = zoneId;
+    // zoneId may be a string or a () => string getter. With a getter the zone
+    // is checked at fire time, not when the engine is built, so a fan whose
+    // location changes mid-show (locationReporter.js) picks up their new
+    // zone's cues from that point on.
+    this._zoneOf = typeof zoneId === "function" ? zoneId : () => zoneId;
     this.renderers = renderers;
     this._onVisibilityChange = onVisibilityChange ?? null;
 
     this.pending = show.cues
-      .filter((cue) => cue.zones.includes("ALL") || cue.zones.includes(zoneId))
       .map((cue) => ({ ...cue, targetServerMs: this.startAtMs + cue.offsetMs, fired: false }))
       .sort((a, b) => a.targetServerMs - b.targetServerMs);
 
@@ -124,6 +127,8 @@ export class CueEngine {
   }
 
   _fire(cue) {
+    const zone = this._zoneOf();
+    if (!cue.zones.includes("ALL") && !cue.zones.includes(zone)) return; // not in scope for this fan's current zone
     const renderer = this.renderers[cue.type];
     if (!renderer) {
       console.warn(`CueEngine: no renderer registered for cue type "${cue.type}"`, cue);

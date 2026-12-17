@@ -1,0 +1,408 @@
+package com.refereex.cheerapp.ui
+
+import android.app.Application
+import android.content.Context
+import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.refereex.cheerapp.BuildConfig
+import com.refereex.cheerapp.assets.AssetStore
+import com.refereex.cheerapp.auth.AccountInfo
+import com.refereex.cheerapp.auth.AuthStore
+import com.refereex.cheerapp.auth.PairingExpiredException
+import com.refereex.cheerapp.engine.CueEngine
+import com.refereex.cheerapp.engine.CueScheduling
+import com.refereex.cheerapp.engine.Renderers
+import com.refereex.cheerapp.engine.StageState
+import com.refereex.cheerapp.location.LocationReporter
+import com.refereex.cheerapp.model.LocationResultDto
+import com.refereex.cheerapp.model.Program
+import com.refereex.cheerapp.model.SeatReport
+import com.refereex.cheerapp.net.ApiClient
+import com.refereex.cheerapp.net.JoinTarget
+import com.refereex.cheerapp.sync.TimeSync
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.Response
+import java.time.Instant
+import kotlin.math.ceil
+import kotlin.math.roundToInt
+
+enum class SeatFeedback { Saving, Recognized, NotRecognized, Offline }
+
+enum class SignInError { Expired }
+
+/** Sign-in dialog progress. errorText is a server message (already readable). */
+data class SignInState(
+    val busy: Boolean = false,
+    val waiting: Boolean = false,
+    val codeSent: Boolean = false,
+    val error: SignInError? = null,
+    val errorText: String? = null,
+)
+
+/** Join-flow progress; ShowScreen maps each to a localized status line. */
+sealed interface Phase {
+    data object Joining : Phase
+    data class Syncing(val eventName: String) : Phase
+    data class WaitingForShow(val zoneId: String, val confidenceMs: Int?, val published: Boolean) : Phase
+    data class Downloading(val zoneId: String, val done: Int, val total: Int) : Phase
+    data class Countdown(val zoneId: String, val playName: String, val seconds: Int) : Phase
+    data class Live(val zoneId: String, val playName: String) : Phase
+    data class Ended(val zoneId: String) : Phase
+    data class Failed(val message: String) : Phase
+}
+
+/**
+ * Runs the same join flow as web/src/main.js: event -> join as a user -> clock sync -> zone
+ * check-in -> wait for the program (scheduled plays) -> pre-fetch assets -> one CueEngine per
+ * scheduled run. The program is re-fetched every 30s, so plays scheduled, edited or removed
+ * after joining are picked up. Lives in a ViewModel so a configuration
+ * change (including switching language, which recreates the activity) doesn't interrupt a
+ * running show.
+ */
+class ShowViewModel(app: Application) : AndroidViewModel(app) {
+    private val prefs = app.getSharedPreferences("cheerapp", Context.MODE_PRIVATE)
+
+    var serverUrl by mutableStateOf(prefs.getString("serverUrl", null) ?: BuildConfig.API_BASE_URL)
+        private set
+    var target by mutableStateOf<JoinTarget?>(null)
+        private set
+    var phase by mutableStateOf<Phase>(Phase.Joining)
+        private set
+    /** Shown once after returning from the background mid-show (cues may have been missed). */
+    var backgroundedWarning by mutableStateOf(false)
+        private set
+    var qrNotRecognized by mutableStateOf(false)
+        private set
+    /** Current zone (fused QR/beacon/GPS); read by the CueEngine at fire time. */
+    var zoneId by mutableStateOf("ALL")
+        private set
+    var location by mutableStateOf<LocationResultDto?>(null)
+        private set
+    /** Fan-entered seat (gate/section/row/seat) for this session. */
+    var seat by mutableStateOf<SeatReport?>(null)
+        private set
+    /** Outcome of the last seat save: true recognized, false not in the seating map, null offline/none. */
+    var seatFeedback by mutableStateOf<SeatFeedback?>(null)
+        private set
+
+    val stage = StageState()
+
+    // --- Optional fan sign-in (auth/AuthStore.kt) ---------------------------------------
+    private val auth = AuthStore(app)
+    var account by mutableStateOf<AccountInfo?>(auth.account)
+        private set
+    var signIn by mutableStateOf(SignInState())
+        private set
+    private var pairingJob: Job? = null
+
+    /** WhatsApp pairing: returns the wa.me link to open; polls until the message arrives. */
+    fun startWhatsAppSignIn(open: (String) -> Unit) {
+        signIn = SignInState(busy = true)
+        viewModelScope.launch {
+            try {
+                val start = auth.startPairing(ApiClient(serverUrl))
+                signIn = SignInState(waiting = true)
+                open(start.url)
+                pairingJob?.cancel()
+                pairingJob = viewModelScope.launch {
+                    val deadline = System.currentTimeMillis() + start.expiresIn * 1000
+                    while (isActive && signIn.waiting && System.currentTimeMillis() < deadline) {
+                        delay(2000)
+                        pollPairingOnce()
+                    }
+                    if (signIn.waiting) signIn = SignInState(error = SignInError.Expired)
+                }
+            } catch (e: Exception) {
+                signIn = SignInState(errorText = e.message)
+            }
+        }
+    }
+
+    /** Also called when returning from WhatsApp, so sign-in completes without waiting. */
+    fun pollPairingNow() {
+        if (signIn.waiting) viewModelScope.launch { pollPairingOnce() }
+    }
+
+    private suspend fun pollPairingOnce() {
+        try {
+            if (auth.pollPairing(ApiClient(serverUrl))) {
+                account = auth.account
+                signIn = SignInState()
+            }
+        } catch (e: PairingExpiredException) {
+            signIn = SignInState(error = SignInError.Expired)
+        } catch (e: Exception) {
+            // transient (offline): keep waiting
+        }
+    }
+
+    fun requestCode(mobile: String) {
+        pairingJob?.cancel()
+        signIn = SignInState(busy = true)
+        viewModelScope.launch {
+            signIn = try {
+                auth.requestCode(ApiClient(serverUrl), mobile)
+                SignInState(codeSent = true)
+            } catch (e: Exception) {
+                SignInState(errorText = e.message)
+            }
+        }
+    }
+
+    fun verifyCode(mobile: String, code: String) {
+        signIn = signIn.copy(busy = true, errorText = null, error = null)
+        viewModelScope.launch {
+            try {
+                auth.verifyCode(ApiClient(serverUrl), mobile, code.trim())
+                account = auth.account
+                signIn = SignInState()
+            } catch (e: Exception) {
+                signIn = SignInState(codeSent = true, errorText = e.message)
+            }
+        }
+    }
+
+    fun cancelSignIn() {
+        pairingJob?.cancel()
+        signIn = SignInState()
+    }
+
+    fun signOut() {
+        viewModelScope.launch {
+            auth.signOut(ApiClient(serverUrl))
+            account = null
+        }
+    }
+
+    private var job: Job? = null
+    private var timeSync: TimeSync? = null
+    /** scheduleId -> (version, engine) for every scheduled run of the program. */
+    private val engines = mutableMapOf<String, Pair<String, CueEngine>>()
+    private var assets: AssetStore? = null
+    private var renderers: Renderers? = null
+    private var presence: WebSocket? = null
+    private var reporter: LocationReporter? = null
+    private var wasBackgrounded = false
+
+    fun updateServerUrl(url: String) {
+        serverUrl = url.trim()
+        prefs.edit().putString("serverUrl", serverUrl).apply()
+    }
+
+    fun join(t: JoinTarget) {
+        leave()
+        target = t
+        seat = t.seat
+        phase = Phase.Joining
+        job = viewModelScope.launch {
+            try {
+                run(t)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                phase = Phase.Failed(e.message ?: e.javaClass.simpleName)
+            }
+        }
+    }
+
+    fun retry() = target?.let(::join)
+
+    fun leave() {
+        job?.cancel()
+        job = null
+        engines.values.forEach { it.second.stop() }
+        engines.clear()
+        timeSync?.stop()
+        timeSync = null
+        presence?.close(1000, null)
+        presence = null
+        reporter?.stop()
+        reporter = null
+        zoneId = "ALL"
+        location = null
+        seat = null
+        seatFeedback = null
+        renderers?.release()
+        renderers = null
+        assets?.release()
+        assets = null
+        stage.clear()
+        target = null
+        backgroundedWarning = false
+        qrNotRecognized = false
+        wasBackgrounded = false
+    }
+
+    fun saveSeat(newSeat: SeatReport?) {
+        seat = newSeat
+        val r = reporter ?: run {
+            seatFeedback = null // reporter not started yet: the seat goes with its first report
+            return
+        }
+        seatFeedback = SeatFeedback.Saving
+        viewModelScope.launch {
+            val result = r.setSeat(newSeat)
+            seatFeedback = when {
+                result == null -> SeatFeedback.Offline
+                newSeat == null -> null
+                result.seatRecognized == false -> SeatFeedback.NotRecognized
+                else -> SeatFeedback.Recognized
+            }
+        }
+    }
+
+    /** Called after the location/Bluetooth permission prompt: restart sensors with what was granted. */
+    fun onLocationPermissionsResult() {
+        reporter?.let {
+            it.stop()
+            it.start(viewModelScope)
+        }
+    }
+
+    fun onBackgrounded() {
+        if (engines.isNotEmpty()) wasBackgrounded = true
+    }
+
+    fun onForegrounded() {
+        if (wasBackgrounded) {
+            wasBackgrounded = false
+            backgroundedWarning = true
+            viewModelScope.launch {
+                delay(8000)
+                backgroundedWarning = false
+            }
+        }
+    }
+
+    private suspend fun run(t: JoinTarget) {
+        val api = ApiClient(serverUrl)
+        val event = api.getEvent(t.eventId)
+        phase = Phase.Syncing(event.name)
+        presence = api.openPresence(t.eventId, PresenceListener(api, t.eventId))
+
+        val sync = TimeSync("${api.baseUrl}/time").also { timeSync = it }
+        sync.start(viewModelScope)
+
+        zoneId = "ALL"
+        t.qrToken?.let { token ->
+            // An unrecognized token falls back to the whole venue rather than blocking the join
+            // (docs/ARCHITECTURE.md §3) - the fan still gets whole-venue cues.
+            runCatching { api.checkin(t.eventId, token) }
+                .onSuccess { zoneId = it.zoneId }
+                .onFailure { qrNotRecognized = true }
+        }
+
+        // Continuous location: QR + beacons + GPS fused server-side. A null zone (no usable
+        // signal) leaves the QR check-in result, or ALL, in place.
+        reporter = LocationReporter(getApplication(), api, t.eventId, t.qrToken) { result ->
+            location = result
+            result.zoneId?.let { zoneId = it }
+        }.also { rep ->
+            // Register as a participant with the link's user type (or the event default).
+            // Best-effort: location reports would create the user anyway.
+            viewModelScope.launch {
+                val token = auth.accessToken(api)
+                account = auth.account
+                runCatching { api.joinEvent(t.eventId, rep.userId, t.userType, token) }
+            }
+            seat?.let { s -> rep.setSeat(s) }
+            rep.start(viewModelScope)
+        }
+
+        var program = api.getProgram(t.eventId)
+        while (program.plays.isEmpty()) {
+            phase = Phase.WaitingForShow(zoneId, sync.confidenceMs?.roundToInt(), published = false)
+            delay(PROGRAM_POLL_MS)
+            program = api.getProgram(t.eventId)
+        }
+
+        val store = AssetStore(getApplication(), api.http, api::resolveAssetUrl).also { assets = it }
+        val loadedPlays = mutableMapOf<String, String?>() // playId -> updatedAt whose assets are loaded
+        suspend fun prepare(p: Program, onProgress: (Int, Int) -> Unit = { _, _ -> }) {
+            val changed = p.plays.map { it.play }.distinctBy { it.playId }.filter { loadedPlays[it.playId] != it.updatedAt }
+            store.preload(changed.flatMap { it.namespacedAssets() }, onProgress)
+            changed.forEach { loadedPlays[it.playId] = it.updatedAt }
+        }
+        prepare(program) { done, total -> phase = Phase.Downloading(zoneId, done, total) }
+
+        val r = Renderers(getApplication(), stage, store).also { renderers = it }
+        fun sync(p: Program) {
+            val wanted = p.plays.associateBy { it.scheduleId }
+            engines.entries.removeAll { (id, run) ->
+                val stale = wanted[id]?.version != run.first
+                if (stale) run.second.stop()
+                stale
+            }
+            for (sp in p.plays) {
+                if (sp.scheduleId in engines) continue
+                val engine = CueEngine(sp.timeline(), { zoneId }, sync::serverNow, r.all())
+                engines[sp.scheduleId] = sp.version to engine
+                engine.start(viewModelScope)
+            }
+        }
+        sync(program)
+
+        // Pick up plays scheduled/edited/removed after joining. A failed refresh keeps running
+        // what we have.
+        viewModelScope.launch {
+            while (isActive && target == t) {
+                delay(PROGRAM_REFRESH_MS)
+                runCatching {
+                    val next = api.getProgram(t.eventId)
+                    prepare(next)
+                    sync(next)
+                    program = next
+                    Log.i(TAG, "program refreshed: ${next.plays.size} runs, ${engines.size} engines")
+                }.onFailure { Log.w(TAG, "program refresh failed", it) }
+            }
+        }
+
+        while (viewModelScope.isActive) {
+            phase = programPhase(program, sync.serverNow())
+            delay(250)
+        }
+    }
+
+    /** Live while any run is playing; otherwise counting down to the next run; else ended. */
+    private fun programPhase(program: Program, now: Double): Phase {
+        var next: Pair<Double, String>? = null
+        for (sp in program.plays) {
+            val tl = sp.timeline()
+            val start = Instant.parse(tl.startAtUtc).toEpochMilli().toDouble()
+            if (now >= start && now <= CueScheduling.showEndMs(tl)) return Phase.Live(zoneId, sp.play.name)
+            if (start > now && (next == null || start < next.first)) next = start to sp.play.name
+        }
+        return next?.let { (start, name) -> Phase.Countdown(zoneId, name, ceil((start - now) / 1000).toInt()) }
+            ?: Phase.Ended(zoneId)
+    }
+
+    /** Reconnects quietly every 5s; presence is for the admin's device count only. */
+    private inner class PresenceListener(private val api: ApiClient, private val eventId: String) : WebSocketListener() {
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = reconnect(webSocket)
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = reconnect(webSocket)
+
+        private fun reconnect(old: WebSocket) {
+            viewModelScope.launch {
+                delay(5000)
+                if (presence === old && target?.eventId == eventId) presence = api.openPresence(eventId, this@PresenceListener)
+            }
+        }
+    }
+
+    override fun onCleared() = leave()
+
+    private companion object {
+        const val TAG = "ShowViewModel"
+        const val PROGRAM_POLL_MS = 5000L
+        const val PROGRAM_REFRESH_MS = 30_000L
+    }
+}

@@ -1,57 +1,100 @@
 """CheerApp backend — FastAPI service backed by Postgres (see app/db.py,
 app/repository.py). Not wired into any other product's DI container on
 purpose — see ../README.md.
+
+Data model: Client → Events → scheduled Plays (shared, reusable) → Actions,
+plus Event → Users (anonymous participants). See app/models.py.
 """
 from __future__ import annotations
 
 import json
+import secrets
 import time
+from collections import Counter
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from jsonschema import Draft202012Validator
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import auth, demo_loop
+from app import location as loc
+from app.auth import CurrentUser, optional_user, require_admin
 from app import repository as repo
 from app.db import engine, get_session
-from app.models import CheckinRequest, CheckinResponse, Event, Show, TimeResponse
+from app.models import (
+    ASSET_ACTION_TYPES,
+    CheckinRequest,
+    CheckinResponse,
+    Client,
+    Crowd,
+    CrowdPoint,
+    CrowdZone,
+    Event,
+    EventPlay,
+    EventSummary,
+    EventUser,
+    JoinRequest,
+    LocationReport,
+    LocationResult,
+    Play,
+    PlaySummary,
+    Program,
+    ScheduledPlay,
+    ScheduleRequest,
+    TimeResponse,
+)
 
-_SCHEMA_PATH = Path(__file__).resolve().parents[2] / "shared" / "show.schema.json"
-_show_validator = Draft202012Validator(json.loads(_SCHEMA_PATH.read_text()))
+_SCHEMA_PATH = Path(__file__).resolve().parents[2] / "shared" / "play.schema.json"
+_play_validator = Draft202012Validator(json.loads(_SCHEMA_PATH.read_text()))
 
 _ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets_store"
 _ASSETS_DIR.mkdir(exist_ok=True)
 
-_ASSET_CUE_TYPES = {"image", "video", "audio"}
+# A user counts as "located" if they sent a location report within this
+# window (clients report every ~10-15s). User rows are deleted after
+# USER_RETENTION without activity.
+LOCATION_ACTIVE_WINDOW = timedelta(minutes=2)
+USER_RETENTION = timedelta(hours=24)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    auth.settings()  # fail fast on missing prod config
+    await auth.bootstrap_admins()
+    loop_task = demo_loop.start()  # optional repeating demo shows (CHEERAPP_DEMO_LOOPS)
     yield
+    if loop_task:
+        loop_task.cancel()
     await engine.dispose()
 
 
-app = FastAPI(title="CheerApp API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="CheerApp API", version="0.2.0", lifespan=lifespan)
 
-# Wide open for now — the web client is served from a different origin
-# (its own static server / future CDN) with no auth yet to scope this to.
-# Tighten to specific origins once there's a real deployment target and/or
-# auth lands (docs/ROADMAP.md Phase 1).
+# Wide open for now — the web client is served from a different origin with
+# no auth yet to scope this to. Tighten once there's a real deployment target
+# and/or auth lands (docs/ROADMAP.md Phase 1).
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["*"],
 )
 
-# Dev-only static file host so Show.assets[].url points at something real
-# for local testing (see ../README.md "Assets"). This is NOT the asset
-# upload/CDN pipeline (docs/ROADMAP.md Phase 1 still open) — there's no
-# upload endpoint, just a directory a producer drops files into by hand.
+# Dev-only static file host so Play.assets[].url points at something real for
+# local testing (see ../README.md "Assets"). NOT the asset upload/CDN pipeline.
+app.include_router(auth.router)
+
 app.mount("/assets", StaticFiles(directory=_ASSETS_DIR), name="assets")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 @app.get("/time", response_model=TimeResponse)
@@ -66,66 +109,288 @@ def get_time() -> TimeResponse:
     return TimeResponse(t1=t1, t2=t2)
 
 
-@app.post("/events", response_model=Event, status_code=201)
+# --- Clients -----------------------------------------------------------------
+
+@app.post("/clients", response_model=Client, status_code=201, dependencies=[Depends(require_admin)])
+async def create_client(client: Client, session: AsyncSession = Depends(get_session)) -> Client:
+    try:
+        return await repo.put_client(session, client)
+    except repo.AlreadyExists:
+        raise HTTPException(status_code=409, detail=f"client {client.clientId!r} already exists")
+
+
+@app.get("/clients", response_model=list[Client], dependencies=[Depends(require_admin)])
+async def list_clients(session: AsyncSession = Depends(get_session)) -> list[Client]:
+    return await repo.list_clients(session)
+
+
+@app.get("/clients/{client_id}", response_model=Client, dependencies=[Depends(require_admin)])
+async def get_client(client_id: str, session: AsyncSession = Depends(get_session)) -> Client:
+    client = await repo.get_client(session, client_id)
+    if not client:
+        raise HTTPException(status_code=404, detail="client not found")
+    return client
+
+
+# --- Plays -------------------------------------------------------------------
+
+def _validate_play(play: Play) -> None:
+    errors = sorted(_play_validator.iter_errors(json.loads(play.model_dump_json())), key=str)
+    if errors:
+        raise HTTPException(
+            status_code=422,
+            detail=[f"{'/'.join(str(p) for p in e.path)}: {e.message}" for e in errors],
+        )
+    if len({a.id for a in play.actions}) != len(play.actions):
+        raise HTTPException(status_code=422, detail="action ids must be unique within a play")
+    # JSON Schema can't express "assetId must exist in assets[]" — check it here,
+    # so a dangling reference fails now, not as a missing render at showtime
+    # (the whole point of pre-fetching assets, docs/ARCHITECTURE.md §5).
+    known = {a.assetId for a in play.assets}
+    missing = sorted(
+        {a.params["assetId"] for a in play.actions if a.type in ASSET_ACTION_TYPES and a.params.get("assetId") not in known}
+    )
+    if missing:
+        raise HTTPException(status_code=422, detail=f"action(s) reference assetId(s) not present in play.assets: {missing}")
+
+
+def _zone_conflicts(play: Play, event: Event) -> list[str]:
+    """Zone ids the play's actions target that this event doesn't have. A shared
+    play addresses zones by id, so every event scheduling it must define them."""
+    have = {z.zoneId for z in event.zones} | {"ALL"}
+    return sorted({z for a in play.actions for z in a.zones if z not in have})
+
+
+def _play_summary(play: Play, used_by: list[str]) -> PlaySummary:
+    return PlaySummary(
+        playId=play.playId,
+        clientId=play.clientId,
+        name=play.name,
+        description=play.description,
+        actionCount=len(play.actions),
+        assetCount=len(play.assets),
+        durationMs=max((a.offsetMs + a.durationMs for a in play.actions), default=0),
+        actionTypes=sorted({a.type for a in play.actions}),
+        usedByEvents=sorted(used_by),
+        updatedAt=play.updatedAt,
+    )
+
+
+@app.post("/plays", response_model=Play, status_code=201, dependencies=[Depends(require_admin)])
+async def create_play(play: Play, session: AsyncSession = Depends(get_session)) -> Play:
+    if not await repo.get_client(session, play.clientId):
+        raise HTTPException(status_code=422, detail=f"unknown clientId {play.clientId!r}")
+    _validate_play(play)
+    try:
+        return await repo.put_play(session, play)
+    except repo.AlreadyExists:
+        raise HTTPException(status_code=409, detail=f"play {play.playId!r} already exists")
+
+
+@app.get("/plays", response_model=list[PlaySummary], dependencies=[Depends(require_admin)])
+async def list_plays(clientId: str | None = None, session: AsyncSession = Depends(get_session)) -> list[PlaySummary]:
+    used = await repo.events_using_plays(session)
+    return [_play_summary(p, used.get(p.playId, [])) for p in await repo.list_plays(session, clientId)]
+
+
+@app.get("/plays/{play_id}", response_model=Play, dependencies=[Depends(require_admin)])
+async def get_play(play_id: str, session: AsyncSession = Depends(get_session)) -> Play:
+    play = await repo.get_play(session, play_id)
+    if not play:
+        raise HTTPException(status_code=404, detail="play not found")
+    return play
+
+
+@app.put("/plays/{play_id}", response_model=Play, dependencies=[Depends(require_admin)])
+async def update_play(play_id: str, body: Play, session: AsyncSession = Depends(get_session)) -> Play:
+    """Replaces a play's content. Because plays are shared, the new actions must
+    still fit every event that schedules this play (zone ids) — otherwise 422."""
+    existing = await repo.get_play(session, play_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="play not found")
+    play = body.model_copy(update={"playId": play_id, "clientId": existing.clientId, "createdAt": existing.createdAt, "updatedAt": _now()})
+    _validate_play(play)
+    conflicts = {e.eventId: c for e in await repo.events_scheduling(session, play_id) if (c := _zone_conflicts(play, e))}
+    if conflicts:
+        raise HTTPException(status_code=422, detail=f"zones missing in events that schedule this play: {conflicts}")
+    return await repo.replace_play(session, play)
+
+
+@app.delete("/plays/{play_id}", status_code=204, dependencies=[Depends(require_admin)])
+async def delete_play(play_id: str, session: AsyncSession = Depends(get_session)) -> Response:
+    try:
+        if not await repo.delete_play(session, play_id):
+            raise HTTPException(status_code=404, detail="play not found")
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail="play is still scheduled in an event — unschedule it first")
+    return Response(status_code=204)
+
+
+# --- Events ------------------------------------------------------------------
+
+@app.post("/events", response_model=Event, status_code=201, dependencies=[Depends(require_admin)])
 async def create_event(event: Event, session: AsyncSession = Depends(get_session)) -> Event:
+    if not await repo.get_client(session, event.clientId):
+        raise HTTPException(status_code=422, detail=f"unknown clientId {event.clientId!r}")
+    # Zones without a QR token get an unguessable one minted here, so every zone
+    # has something printable on its signage. A caller-supplied token is kept.
+    for zone in event.zones:
+        if not zone.qrToken:
+            zone.qrToken = secrets.token_urlsafe(12)
+    if len({z.zoneId for z in event.zones}) != len(event.zones):
+        raise HTTPException(status_code=422, detail="zone ids must be unique within an event")
     try:
         return await repo.put_event(session, event)
-    except repo.EventAlreadyExists:
+    except repo.AlreadyExists:
         raise HTTPException(status_code=409, detail=f"event {event.eventId!r} already exists")
 
 
 @app.get("/events/{event_id}", response_model=Event)
 async def get_event(event_id: str, session: AsyncSession = Depends(get_session)) -> Event:
+    return await _event_or_404(session, event_id)
+
+
+async def _event_or_404(session: AsyncSession, event_id: str) -> Event:
     event = await repo.get_event(session, event_id)
     if not event:
         raise HTTPException(status_code=404, detail="event not found")
     return event
 
 
-@app.post("/events/{event_id}/shows", response_model=Show)
-async def publish_show(event_id: str, show: Show, session: AsyncSession = Depends(get_session)) -> Show:
-    if not await repo.get_event(session, event_id):
-        raise HTTPException(status_code=404, detail="event not found")
-    if show.eventId != event_id:
-        raise HTTPException(status_code=400, detail="show.eventId does not match URL")
+def _window(sp: ScheduledPlay) -> tuple[datetime, datetime]:
+    dur = max((a.offsetMs + a.durationMs for a in sp.play.actions), default=0)
+    return sp.startAtUtc, sp.startAtUtc + timedelta(milliseconds=dur)
 
-    errors = sorted(_show_validator.iter_errors(json.loads(show.model_dump_json())), key=str)
-    if errors:
-        raise HTTPException(
-            status_code=422,
-            detail=[f"{'/'.join(str(p) for p in e.path)}: {e.message}" for e in errors],
+
+@app.get("/events", response_model=list[EventSummary], dependencies=[Depends(require_admin)])
+async def list_events(session: AsyncSession = Depends(get_session)) -> list[EventSummary]:
+    """Admin monitoring list — every event with its derived status, program
+    summary, user counts and live counters (see EventSummary)."""
+    now = _now()
+    await repo.purge_stale_users(session, now - USER_RETENTION)
+    rows = await repo.list_events(session)
+    programs = await repo.get_programs(session)
+    counts = await repo.user_counts(session, now - LOCATION_ACTIVE_WINDOW)
+
+    out = []
+    for event, client in rows:
+        program = programs.get(event.eventId, [])
+        windows = [_window(sp) for sp in program]
+        if not program:
+            status = "draft"
+        elif any(s <= now <= e for s, e in windows):
+            status = "live"
+        elif now > max(e for _, e in windows):
+            status = "ended"
+        else:
+            status = "scheduled"
+        upcoming = [sp for sp in program if sp.startAtUtc > now]
+        c = counts.get(event.eventId, {"byType": {}, "located": 0})
+        room = _rooms.get(event.eventId)
+        out.append(
+            EventSummary(
+                eventId=event.eventId,
+                name=event.name,
+                venue=event.venue,
+                eventType=event.eventType,
+                clientId=client.clientId,
+                clientName=client.name,
+                startTimeUtc=event.startTimeUtc,
+                createdAt=event.createdAt,
+                defaultUserType=event.defaultUserType,
+                zoneCount=len(event.zones),
+                status=status,
+                playCount=len(program),
+                actionCount=sum(len(sp.play.actions) for sp in program),
+                nextPlayName=upcoming[0].play.name if upcoming else None,
+                nextPlayStartAtUtc=upcoming[0].startAtUtc if upcoming else None,
+                programStartAtUtc=min((s for s, _ in windows), default=None),
+                programEndAtUtc=max((e for _, e in windows), default=None),
+                users=sum(c["byType"].values()),
+                usersByType=c["byType"],
+                connectedDevices=room.fan_count if room else 0,
+                checkins=sum(_checkins.get(event.eventId, Counter()).values()),
+                checkinsByZone=dict(_checkins.get(event.eventId, Counter())),
+                locatedDevices=c["located"],
+            )
         )
+    return out
 
-    # The JSON Schema can't express "assetId must exist in assets[]" as a
-    # cross-array reference, so check it here. Catching a dangling
-    # assetId at publish time — not live, as a missing render at showtime
-    # — is the whole point of pre-fetching assets ahead of the show
-    # (docs/ARCHITECTURE.md §5): a cue an AssetStore can't resolve is
-    # exactly the live network dependency that's supposed to be
-    # impossible by showtime.
-    known_asset_ids = {a.assetId for a in show.assets}
-    missing = sorted(
+
+# --- Event program -----------------------------------------------------------
+
+@app.post("/events/{event_id}/plays", response_model=EventPlay, status_code=201, dependencies=[Depends(require_admin)])
+async def schedule_play(event_id: str, body: ScheduleRequest, session: AsyncSession = Depends(get_session)) -> EventPlay:
+    """Schedule a play in this event at startAtUtc. The same play may be
+    scheduled in many events, and more than once in one event."""
+    event = await _event_or_404(session, event_id)
+    play = await repo.get_play(session, body.playId)
+    if not play:
+        raise HTTPException(status_code=422, detail=f"unknown playId {body.playId!r}")
+    if conflicts := _zone_conflicts(play, event):
+        raise HTTPException(status_code=422, detail=f"play targets zones this event doesn't have: {conflicts}")
+    ep = EventPlay(scheduleId=f"sched_{secrets.token_hex(6)}", eventId=event_id, playId=play.playId, startAtUtc=body.startAtUtc)
+    return await repo.schedule_play(session, ep, _now())
+
+
+@app.delete("/events/{event_id}/plays/{schedule_id}", status_code=204, dependencies=[Depends(require_admin)])
+async def unschedule_play(event_id: str, schedule_id: str, session: AsyncSession = Depends(get_session)) -> Response:
+    if not await repo.unschedule_play(session, event_id, schedule_id):
+        raise HTTPException(status_code=404, detail="scheduled play not found")
+    return Response(status_code=204)
+
+
+@app.get("/events/{event_id}/program", response_model=Program)
+async def get_program(event_id: str, session: AsyncSession = Depends(get_session)) -> Program:
+    """Every play scheduled in the event, with full actions + assets, in start
+    order — what fan clients pre-fetch and run. Clients re-poll it to pick up
+    plays scheduled or edited after they joined."""
+    await _event_or_404(session, event_id)
+    return Program(eventId=event_id, plays=await repo.get_program(session, event_id))
+
+
+# --- Users -------------------------------------------------------------------
+
+@app.post("/events/{event_id}/users", response_model=EventUser)
+async def join_event(
+    event_id: str,
+    body: JoinRequest,
+    session: AsyncSession = Depends(get_session),
+    user: CurrentUser | None = Depends(optional_user),
+) -> EventUser:
+    """A phone joining the event (idempotent — rejoining keeps joinedAt and the
+    location state, and updates userType only if one is given). Signing in is
+    optional for fans: with a valid token the participant is linked to the account."""
+    event = await _event_or_404(session, event_id)
+    prior = await repo.get_event_user(session, event_id, body.userId)
+    now = _now()
+    user_type = body.userType or (prior.user_type if prior else event.defaultUserType)
+    await repo.upsert_event_user(
+        session,
         {
-            cue.params["assetId"]
-            for cue in show.cues
-            if cue.type in _ASSET_CUE_TYPES and cue.params.get("assetId") not in known_asset_ids
-        }
+            "event_id": event_id,
+            "user_id": body.userId,
+            "user_type": user_type,
+            "joined_at": now,
+            "source": prior.source if prior else "none",
+            "confidence": prior.confidence if prior else "none",
+            "updated_at": now,
+            **({"account_id": user.account_id} if user else {}),
+        },
+        insert_only=("joined_at", "source", "confidence"),
     )
-    if missing:
-        raise HTTPException(
-            status_code=422,
-            detail=f"cue(s) reference assetId(s) not present in show.assets: {missing}",
-        )
-
-    return await repo.put_show(session, show)
-
-
-@app.get("/events/{event_id}/show", response_model=Show)
-async def get_show(event_id: str, session: AsyncSession = Depends(get_session)) -> Show:
-    show = await repo.get_show(session, event_id)
-    if not show:
-        raise HTTPException(status_code=404, detail="no published show for this event")
-    return show
+    row = await repo.get_event_user(session, event_id, body.userId)
+    await session.refresh(row)
+    return EventUser(
+        userId=row.user_id,
+        eventId=event_id,
+        userType=row.user_type,
+        zoneId=row.zone_id,
+        source=row.source,
+        joinedAt=row.joined_at,
+        lastSeenAt=row.updated_at,
+    )
 
 
 @app.post("/events/{event_id}/checkin", response_model=CheckinResponse)
@@ -133,7 +398,134 @@ async def checkin(event_id: str, body: CheckinRequest, session: AsyncSession = D
     zone_id = await repo.resolve_qr_token(session, event_id, body.qrToken)
     if not zone_id:
         raise HTTPException(status_code=404, detail="unrecognized QR token for this event")
+    _checkins.setdefault(event_id, Counter())[zone_id] += 1
     return CheckinResponse(zoneId=zone_id)
+
+
+# Successful check-ins per event per zone, for the admin monitoring screen.
+# Per-process and in-memory (resets on restart) — a monitoring signal, not an
+# attendance record.
+_checkins: dict[str, Counter] = {}
+
+
+# --- Fan location ------------------------------------------------------------
+
+def _venue_geo(event: Event) -> loc.VenueGeo:
+    center = (event.venueLat, event.venueLng) if event.venueLat is not None and event.venueLng is not None else None
+    return loc.VenueGeo(
+        beacon_uuid=event.beaconUuid,
+        center=center,
+        radius_m=event.venueRadiusM,
+        zones=tuple(
+            loc.ZoneGeo(
+                zone_id=z.zoneId,
+                beacon_majors=tuple(z.beaconMajors),
+                geofence=tuple(tuple(p) for p in z.geofence) if z.geofence else None,
+                seats=tuple(
+                    loc.SeatRange(r.section, r.rowFrom, r.rowTo, r.seatFrom, r.seatTo, r.gate) for r in z.seats
+                ),
+            )
+            for z in event.zones
+        ),
+    )
+
+
+@app.post("/events/{event_id}/location", response_model=LocationResult)
+async def report_location(
+    event_id: str, body: LocationReport, session: AsyncSession = Depends(get_session)
+) -> LocationResult:
+    """Fuses a user's seat / QR / beacon / GPS signals into one zone
+    (app/location.py) and stores it on the user. The client should adopt the
+    returned zoneId for action scoping. Implicitly joins an unknown user with
+    the event's default user type."""
+    event = await _event_or_404(session, event_id)
+
+    prior = await repo.get_event_user(session, event_id, body.userId)
+    qr_zone = prior.qr_zone_id if prior else None
+    if body.qrToken:
+        resolved = await repo.resolve_qr_token(session, event_id, body.qrToken)
+        if resolved:
+            qr_zone = resolved
+
+    gps = loc.GpsFix(body.gps.lat, body.gps.lng, body.gps.accuracyM) if body.gps else None
+    readings = [loc.BeaconReading(b.uuid, b.major, b.minor, b.rssi) for b in body.beacons]
+    venue = _venue_geo(event)
+
+    seat_zone = None if body.clearSeat else (prior.seat_zone_id if prior else None)
+    seat_recognized = None
+    if body.seat:
+        s = body.seat
+        resolved_seat = loc.seat_zone(venue, loc.Seat(s.section, s.row, s.seat, s.gate))
+        seat_recognized = resolved_seat is not None
+        seat_zone = resolved_seat  # an unrecognized new seat replaces (clears) the old one
+
+    previous_beacon = prior.beacon_zone_id if prior else None
+    result = loc.resolve(
+        venue, qr_zone=qr_zone, readings=readings, gps=gps, previous_beacon_zone=previous_beacon, seat_zone_id=seat_zone
+    )
+    beacon_zone, _ = loc.beacon_zone(venue, readings, previous_beacon)
+
+    now = _now()
+    await repo.upsert_event_user(
+        session,
+        {
+            "event_id": event_id,
+            "user_id": body.userId,
+            "user_type": prior.user_type if prior else event.defaultUserType,
+            "joined_at": now,
+            "zone_id": result.zone_id,
+            "source": result.source,
+            "confidence": result.confidence,
+            "in_venue": result.in_venue,
+            "qr_zone_id": qr_zone,
+            "beacon_zone_id": beacon_zone,
+            "seat_zone_id": seat_zone,
+            # Keep the last GPS fix if this report had none (e.g. a beacon-only tick).
+            "lat": gps.lat if gps else (prior.lat if prior else None),
+            "lng": gps.lng if gps else (prior.lng if prior else None),
+            "accuracy_m": gps.accuracy_m if gps else (prior.accuracy_m if prior else None),
+            "located_at": now,
+            "updated_at": now,
+        },
+        insert_only=("joined_at", "user_type"),
+    )
+    return LocationResult(
+        zoneId=result.zone_id,
+        source=result.source,
+        confidence=result.confidence,
+        inVenue=result.in_venue,
+        seatRecognized=seat_recognized,
+    )
+
+
+@app.get("/events/{event_id}/crowd", response_model=Crowd, dependencies=[Depends(require_admin)])
+async def get_crowd(event_id: str, session: AsyncSession = Depends(get_session)) -> Crowd:
+    """Admin: where the crowd is right now — users per zone (by signal source),
+    users per user type, and GPS points for the map. Location stats only count
+    users who reported within LOCATION_ACTIVE_WINDOW."""
+    event = await _event_or_404(session, event_id)
+    rows = await repo.active_located_users(session, event_id, _now() - LOCATION_ACTIVE_WINDOW)
+
+    zones = []
+    for z in event.zones:
+        in_zone = [r for r in rows if r.zone_id == z.zoneId]
+        zones.append(
+            CrowdZone(zoneId=z.zoneId, label=z.label, devices=len(in_zone), bySource=dict(Counter(r.source for r in in_zone)))
+        )
+    return Crowd(
+        eventId=event_id,
+        activeWindowSec=int(LOCATION_ACTIVE_WINDOW.total_seconds()),
+        totalDevices=len(rows),
+        unassigned=sum(1 for r in rows if r.zone_id is None),
+        outsideVenue=sum(1 for r in rows if r.in_venue is False),
+        byUserType=await repo.users_by_type(session, event_id),
+        zones=zones,
+        points=[
+            CrowdPoint(lat=r.lat, lng=r.lng, accuracyM=r.accuracy_m or 0, zoneId=r.zone_id, source=r.source)
+            for r in rows
+            if r.lat is not None and r.lng is not None
+        ],
+    )
 
 
 # --- Live control channel -------------------------------------------------
@@ -144,6 +536,15 @@ async def checkin(event_id: str, body: CheckinRequest, session: AsyncSession = D
 class _EventRoom:
     def __init__(self) -> None:
         self.connections: set[WebSocket] = set()
+        self.fans: set[WebSocket] = set()  # subset of connections that joined with ?role=fan
+
+    @property
+    def fan_count(self) -> int:
+        return len(self.fans)
+
+    def discard(self, ws: WebSocket) -> None:
+        self.connections.discard(ws)
+        self.fans.discard(ws)
 
     async def broadcast(self, message: dict) -> None:
         dead = []
@@ -153,23 +554,34 @@ class _EventRoom:
             except Exception:
                 dead.append(ws)
         for ws in dead:
-            self.connections.discard(ws)
+            self.discard(ws)
 
 
 _rooms: dict[str, _EventRoom] = {}
 
 
 @app.websocket("/events/{event_id}/live")
-async def live_control(websocket: WebSocket, event_id: str) -> None:
+async def live_control(
+    websocket: WebSocket, event_id: str, role: str = Query("operator"), token: str | None = Query(None)
+) -> None:
+    # Fan clients connect with ?role=fan so the admin screen can show a live
+    # "devices connected" count per event (EventSummary.connectedDevices).
+    # Anything else is an operator, which can broadcast to every phone in the
+    # room - admins only (?token=<access token>; browsers can't set headers here).
+    if role != "fan" and await auth.admin_from_token(token) is None:
+        await websocket.close(code=4401)
+        return
     await websocket.accept()
     room = _rooms.setdefault(event_id, _EventRoom())
     room.connections.add(websocket)
+    if role == "fan":
+        room.fans.add(websocket)
     try:
         while True:
-            # Only an operator client is expected to send; fans just
-            # listen. Any inbound message is broadcast verbatim to the
-            # room (e.g. {"type": "abort", "cueId": "c2"}).
+            # Only an operator client is expected to send; fans just listen.
+            # Any inbound message is broadcast verbatim to the room.
             message = await websocket.receive_json()
-            await room.broadcast(message)
+            if role != "fan":
+                await room.broadcast(message)
     except WebSocketDisconnect:
-        room.connections.discard(websocket)
+        room.discard(websocket)

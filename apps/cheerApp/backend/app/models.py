@@ -1,8 +1,17 @@
-"""Pydantic models for the CheerApp v1 contract.
+"""Pydantic models for the CheerApp v2 contract.
 
-Mirrors ../../shared/show.schema.json — that JSON Schema is the source of
-truth for the wire format (validated explicitly in main.py on publish);
-these models are the FastAPI-facing view of the same shape.
+Domain (docs/ARCHITECTURE.md "Data model"):
+
+    Client 1──* Event *──* Play        (via EventPlay: a scheduled run of a play)
+                  │         └──* Action (flash / screen_paint / photo / audio / video)
+                  ├──* Zone
+                  └──* EventUser       (one anonymous participant per phone per event)
+
+A Play is a reusable, undated list of Actions owned by a Client. An Event
+schedules any number of Plays, each with its own start time (EventPlay), so
+the same Play can be shared across events — or run twice in one. The JSON
+shape of a Play is defined by ../../shared/play.schema.json (validated
+explicitly on create/update in main.py); these models are the FastAPI view.
 """
 from __future__ import annotations
 
@@ -12,28 +21,81 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-CueType = Literal["flash", "color", "image", "video", "audio"]
+ClientType = Literal["team", "club", "theater", "stadium"]
+UserType = Literal["fans", "supporters", "public_crowd"]
+EventType = Literal["sports_game", "concert", "show", "opera"]
+ActionType = Literal["flash", "screen_paint", "photo", "audio", "video"]
 AssetType = Literal["image", "video", "audio"]
+
+# Action types that reference a play asset via params.assetId.
+ASSET_ACTION_TYPES = {"photo", "video", "audio"}
 
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex[:12]}"
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# --- Client ------------------------------------------------------------------
+
+class Client(BaseModel):
+    """Whoever runs events: a team, club, theater or stadium."""
+    clientId: str = Field(default_factory=lambda: _new_id("client"))
+    name: str = Field(min_length=1, max_length=120)
+    clientType: ClientType
+    createdAt: datetime = Field(default_factory=_now)
+
+
+# --- Event & zones -----------------------------------------------------------
+
+class SeatRange(BaseModel):
+    """Ticketed seats that belong to a zone, for fans who enter (or scan) their
+    gate/section/row/seat. Unset bounds match anything; rows may be numbers
+    ("1"-"20") or letters ("A"-"F"); a single bound means exactly that value."""
+    section: str = Field(min_length=1, max_length=20)
+    gate: str | None = Field(default=None, max_length=20)
+    rowFrom: str | None = Field(default=None, max_length=10)
+    rowTo: str | None = Field(default=None, max_length=10)
+    seatFrom: str | None = Field(default=None, max_length=10)
+    seatTo: str | None = Field(default=None, max_length=10)
+
+
 class Zone(BaseModel):
     zoneId: str
     label: str
-    qrToken: str | None = None  # signed token printed on that zone's QR code
+    qrToken: str | None = None  # token printed on that zone's QR code
+    # Location (docs/LOCATION_ID.md "Location fusion"): iBeacon `major` values of
+    # the beacons installed in this zone, an optional GPS geofence ring, and the
+    # ticketed seats it covers.
+    beaconMajors: list[int] = Field(default_factory=list)
+    geofence: list[tuple[float, float]] | None = None  # [(lat, lng), ...], >= 3 points
+    seats: list[SeatRange] = Field(default_factory=list)
 
 
 class Event(BaseModel):
     eventId: str = Field(default_factory=lambda: _new_id("event"))
+    clientId: str
+    eventType: EventType
     name: str
     venue: str
     startTimeUtc: datetime
+    # User type a participant gets when their join link doesn't say
+    # (?userType=supporters, e.g. a link handed out in the home end).
+    defaultUserType: UserType = "public_crowd"
     zones: list[Zone] = Field(default_factory=list)
-    createdAt: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    createdAt: datetime = Field(default_factory=_now)
+    # Location: the iBeacon proximity UUID every beacon at this venue broadcasts,
+    # and an optional venue circle used for the "in venue" GPS check.
+    beaconUuid: str | None = None
+    venueLat: float | None = None
+    venueLng: float | None = None
+    venueRadiusM: float | None = None
 
+
+# --- Play & actions ----------------------------------------------------------
 
 class Asset(BaseModel):
     assetId: str
@@ -42,24 +104,127 @@ class Asset(BaseModel):
     sha256: str | None = None
 
 
-class Cue(BaseModel):
+class Action(BaseModel):
     id: str
-    offsetMs: int = Field(ge=0)
+    offsetMs: int = Field(ge=0)  # relative to the scheduled play's startAtUtc
     durationMs: int = Field(ge=0)
-    type: CueType
+    type: ActionType
     params: dict
     zones: list[str] = Field(min_length=1)  # zone ids, or ["ALL"]
 
 
-class Show(BaseModel):
-    schemaVersion: Literal["v1"] = "v1"
-    showId: str = Field(default_factory=lambda: _new_id("show"))
-    eventId: str
-    startAtUtc: datetime
+class Play(BaseModel):
+    """A reusable, undated list of actions. Shared by every event that schedules it:
+    editing a play changes it everywhere it's scheduled."""
+    schemaVersion: Literal["v2"] = "v2"
+    playId: str = Field(default_factory=lambda: _new_id("play"))
+    clientId: str
+    name: str = Field(min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=1000)
     assets: list[Asset] = Field(default_factory=list)
-    cues: list[Cue] = Field(default_factory=list)
-    createdAt: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    actions: list[Action] = Field(default_factory=list)
+    createdAt: datetime = Field(default_factory=_now)
+    updatedAt: datetime = Field(default_factory=_now)
 
+
+class PlaySummary(BaseModel):
+    playId: str
+    clientId: str
+    name: str
+    description: str | None
+    actionCount: int
+    assetCount: int
+    durationMs: int
+    actionTypes: list[str]
+    usedByEvents: list[str]
+    updatedAt: datetime
+
+
+class ScheduleRequest(BaseModel):
+    playId: str
+    startAtUtc: datetime
+
+
+class EventPlay(BaseModel):
+    """One scheduled run of a play within an event."""
+    scheduleId: str
+    eventId: str
+    playId: str
+    startAtUtc: datetime
+
+
+class ScheduledPlay(BaseModel):
+    scheduleId: str
+    startAtUtc: datetime
+    play: Play
+
+
+class Program(BaseModel):
+    """Everything a fan client runs for an event: every scheduled play, in start order."""
+    eventId: str
+    plays: list[ScheduledPlay]
+
+
+# --- Users -------------------------------------------------------------------
+
+class JoinRequest(BaseModel):
+    """A phone joining an event. userId is random per event session — never a
+    hardware id or account (privacy rule in docs/LOCATION_ID.md)."""
+    userId: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    userType: UserType | None = None  # None -> the event's defaultUserType
+
+
+class EventUser(BaseModel):
+    userId: str
+    eventId: str
+    userType: UserType
+    zoneId: str | None
+    source: str
+    joinedAt: datetime
+    lastSeenAt: datetime
+
+
+# --- Admin monitoring --------------------------------------------------------
+
+EventStatus = Literal["draft", "scheduled", "live", "ended"]
+
+
+class EventSummary(BaseModel):
+    """One row of the admin monitoring screen (GET /events).
+
+    `status` is derived from the program: "draft" with no plays scheduled,
+    "live" while any scheduled play is running, "ended" once the last one has
+    finished, otherwise "scheduled".
+
+    `connectedDevices` and `checkins` are live, per-process counters (reset
+    when the API restarts); `users*` and `locatedDevices` come from the DB.
+    """
+    eventId: str
+    name: str
+    venue: str
+    eventType: EventType
+    clientId: str
+    clientName: str
+    startTimeUtc: datetime
+    createdAt: datetime
+    defaultUserType: UserType
+    zoneCount: int
+    status: EventStatus
+    playCount: int = 0
+    actionCount: int = 0
+    nextPlayName: str | None = None
+    nextPlayStartAtUtc: datetime | None = None
+    programStartAtUtc: datetime | None = None
+    programEndAtUtc: datetime | None = None
+    users: int = 0
+    usersByType: dict[str, int] = Field(default_factory=dict)
+    connectedDevices: int = 0
+    checkins: int = 0
+    checkinsByZone: dict[str, int] = Field(default_factory=dict)
+    locatedDevices: int = 0  # users with a location report in the last LOCATION_ACTIVE_WINDOW
+
+
+# --- Check-in, time ----------------------------------------------------------
 
 class CheckinRequest(BaseModel):
     qrToken: str
@@ -73,9 +238,81 @@ class TimeResponse(BaseModel):
     """t1/t2 for the client's SNTP-style calc — see docs/SYNC_DESIGN.md §1.
 
     t1: server-clock timestamp when the request was received.
-    t2: server-clock timestamp when the response was written (kept
-    distinct from t1 in case request handling has non-trivial cost).
+    t2: server-clock timestamp when the response was written.
     Both are epoch milliseconds, UTC.
     """
     t1: int
     t2: int
+
+
+# --- Location ----------------------------------------------------------------
+
+LocationSource = Literal["seat", "beacon", "qr", "gps", "none"]
+LocationConfidence = Literal["high", "medium", "low", "none"]
+
+
+class GpsReport(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+    accuracyM: float = Field(ge=0)
+
+
+class BeaconReport(BaseModel):
+    uuid: str
+    major: int = Field(ge=0, le=65535)
+    minor: int | None = Field(default=None, ge=0, le=65535)
+    rssi: float
+
+
+class SeatReport(BaseModel):
+    """What the fan typed (or scanned from a seat QR). Only used to resolve a
+    zone — never stored (docs/LOCATION_ID.md "Privacy")."""
+    section: str = Field(min_length=1, max_length=20)
+    row: str = Field(min_length=1, max_length=10)
+    seat: str = Field(min_length=1, max_length=10)
+    gate: str | None = Field(default=None, max_length=20)
+
+
+class LocationReport(BaseModel):
+    """Sent by a fan client every ~10-15s while in the event."""
+    userId: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    qrToken: str | None = None
+    gps: GpsReport | None = None
+    beacons: list[BeaconReport] = Field(default_factory=list, max_length=64)
+    seat: SeatReport | None = None
+    clearSeat: bool = False  # fan removed their seat entry
+
+
+class LocationResult(BaseModel):
+    zoneId: str | None
+    source: LocationSource
+    confidence: LocationConfidence
+    inVenue: bool | None
+    seatRecognized: bool | None = None  # set when this report carried a seat: did it map to a zone?
+
+
+class CrowdZone(BaseModel):
+    zoneId: str
+    label: str
+    devices: int
+    bySource: dict[str, int]
+
+
+class CrowdPoint(BaseModel):
+    """A GPS position for the admin map. Deliberately carries no user id."""
+    lat: float
+    lng: float
+    accuracyM: float
+    zoneId: str | None
+    source: LocationSource
+
+
+class Crowd(BaseModel):
+    eventId: str
+    activeWindowSec: int
+    totalDevices: int
+    unassigned: int
+    outsideVenue: int
+    byUserType: dict[str, int]
+    zones: list[CrowdZone]
+    points: list[CrowdPoint]

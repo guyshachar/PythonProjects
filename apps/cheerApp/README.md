@@ -22,19 +22,20 @@ No production infrastructure has been provisioned yet.
 
 | Platform | Timing | Status |
 |---|---|---|
-| Web (PWA) | MVP | scaffolded — `web/` |
+| Web (PWA) | MVP | fan client + admin screen — `web/` |
 | iOS (native) | Phase 2 | Swift prototypes — `ios/` (real Xcode project TBD, created in Xcode, not by hand) |
-| Android (native) | Phase 3 (later, per request) | not started — will mirror `android/`'s existing Kotlin multi-module setup when it starts |
+| Android (native) | pulled forward on request | Kotlin + Compose fan app — `android/` (join/QR check-in, sync, all five cue types incl. real torch) |
 
 ## Folder layout
 
 ```
 cheerApp/
   docs/            architecture, sync design, show format, location ID, roadmap
-  backend/         FastAPI service: events/shows/zones CRUD, time endpoint, live WS control
-  web/             browser client prototype (time sync + cue engine + effect rendering)
+  backend/         FastAPI service: clients/events/plays/program/users, time endpoint, live WS control
+  web/             fan client (index.html) + admin monitoring/create-event screen (admin.html)
+  android/         native Android fan app (Kotlin + Jetpack Compose)
   ios/             Swift source prototypes for the same engine (torch, screen, media)
-  shared/          show.schema.json — the wire format every client & the backend agree on
+  shared/          play.schema.json — the wire format every client & the backend agree on
 ```
 
 ## Read next
