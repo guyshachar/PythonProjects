@@ -60,4 +60,21 @@
     <string name="sign_in_expired">That sign-in attempt expired. Try again.</string>
     <string name="signed_in_as">Signed in as %1$s</string>
     <string name="sign_out">Sign out</string>
+    <string name="perm_title">What my phone may do</string>
+    <string name="perm_short">Effects</string>
+    <string name="perm_footer">Switched-off effects are skipped on this phone. Some events don\'t use every effect.</string>
+    <string name="perm_screen_paint">Screen colours</string>
+    <string name="perm_screen_paint_hint">Fill the screen with the show\'s colours</string>
+    <string name="perm_flash">Flashlight</string>
+    <string name="perm_flash_hint">Strobe the camera light</string>
+    <string name="perm_photo">Pictures</string>
+    <string name="perm_photo_hint">Show images on the screen</string>
+    <string name="perm_video">Video</string>
+    <string name="perm_video_hint">Play video clips</string>
+    <string name="perm_audio">Sound</string>
+    <string name="perm_audio_hint">Play sound through the speaker</string>
+    <string name="reminder_channel">Show reminders</string>
+    <string name="reminder_3min">%1$s starts in 3 minutes. Open CheerApp and keep the screen on.</string>
+    <string name="reminder_30s">%1$s starts in 30 seconds! Open CheerApp now.</string>
+    <string name="run_now_notice">%1$s starts in %2$d seconds! Open CheerApp now.</string>
 </resources>

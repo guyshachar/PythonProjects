@@ -27,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import android.Manifest
@@ -184,6 +185,9 @@ fun JoinScreen(vm: ShowViewModel) {
         }
 
         Spacer(Modifier.height(32.dp))
+        var showPerms by rememberSaveable { mutableStateOf(false) }
+        TextButton(onClick = { showPerms = true }) { Text(stringResource(R.string.perm_title), color = Color(0xFF8B95A3)) }
+        if (showPerms) ActionPermissionsDialog(vm) { showPerms = false }
         TextButton(onClick = { showServer = !showServer }) { Text(stringResource(R.string.advanced), color = Color(0xFF8B95A3)) }
         if (showServer) {
             OutlinedTextField(
@@ -210,6 +214,13 @@ fun ShowScreen(vm: ShowViewModel) {
         onDispose { view.keepScreenOn = false }
     }
     val stage = vm.stage
+    // Show reminders need notification permission (Android 13+); ask once when joining.
+    val notifPermission = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { }
+    LaunchedEffect(Unit) {
+        if (android.os.Build.VERSION.SDK_INT >= 33) notifPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+    }
     var showSeatDialog by rememberSaveable { mutableStateOf(false) }
     if (showSeatDialog) SeatDialog(vm) { showSeatDialog = false }
 
@@ -281,6 +292,9 @@ fun ShowScreen(vm: ShowViewModel) {
                         color = Accent,
                     )
                 }
+                var showPerms by rememberSaveable { mutableStateOf(false) }
+                TextButton(onClick = { showPerms = true }) { Text(stringResource(R.string.perm_short), color = Accent) }
+                if (showPerms) ActionPermissionsDialog(vm) { showPerms = false }
                 TextButton(onClick = vm::leave) { Text(stringResource(R.string.leave), color = Color.White.copy(alpha = 0.7f)) }
                 if (vm.phase is Phase.Failed) {
                     TextButton(onClick = { vm.retry() }) { Text(stringResource(R.string.retry), color = Accent) }
@@ -477,5 +491,38 @@ fun SignInDialog(vm: ShowViewModel, onClose: () -> Unit) {
         },
         confirmButton = {},
         dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.seat_close)) } },
+    )
+}
+
+
+/** "What my phone may do": the fan's own on/off per effect type. */
+@Composable
+fun ActionPermissionsDialog(vm: ShowViewModel, onClose: () -> Unit) {
+    val labels = mapOf(
+        "screen_paint" to (R.string.perm_screen_paint to R.string.perm_screen_paint_hint),
+        "flash" to (R.string.perm_flash to R.string.perm_flash_hint),
+        "photo" to (R.string.perm_photo to R.string.perm_photo_hint),
+        "video" to (R.string.perm_video to R.string.perm_video_hint),
+        "audio" to (R.string.perm_audio to R.string.perm_audio_hint),
+    )
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(stringResource(R.string.perm_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                ACTION_TYPES.forEach { type ->
+                    val (label, hint) = labels.getValue(type)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(stringResource(label))
+                            Text(stringResource(hint), fontSize = 12.sp, color = Color.Gray)
+                        }
+                        Switch(checked = type in vm.allowedActionTypes, onCheckedChange = { vm.setActionAllowed(type, it) })
+                    }
+                }
+                Text(stringResource(R.string.perm_footer), fontSize = 12.sp, color = Color.Gray)
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.seat_close)) } },
     )
 }

@@ -92,7 +92,7 @@ data class Program(val eventId: String, val plays: List<ScheduledPlay> = emptyLi
 data class Timeline(val startAtUtc: String, val cues: List<Cue>)
 
 @Serializable
-data class JoinRequest(val userId: String, val userType: String? = null)
+data class JoinRequest(val userId: String, val userType: String? = null, val allowedActionTypes: List<String>? = null)
 
 @Serializable
 data class EventUser(val eventId: String, val userId: String, val userType: String)

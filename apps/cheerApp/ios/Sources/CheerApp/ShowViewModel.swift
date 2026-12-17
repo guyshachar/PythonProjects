@@ -41,6 +41,14 @@ final class ShowViewModel: ObservableObject {
     let stage = StageState()
     /// Optional fan sign-in (Auth.swift); joining works without it.
     let auth = AuthStore()
+    /// The fan's own limits on what this phone does (ActionPermissions.swift).
+    let permissions = ActionPermissions()
+    private var joinedUserId: String?
+    /// "Run now" plays pushed over the live channel (the program endpoint is edge-cached, so a
+    /// refresh could see them up to ~40 s late); merged into every program until they're over.
+    private var pushedRuns: [ScheduledPlay] = []
+    private var pushedVersion = 0
+    private var onPushed: (() -> Void)?
 
     private var runTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
@@ -60,6 +68,28 @@ final class ShowViewModel: ObservableObject {
 
     /// Client for sign-in calls (the server URL can change on the Join screen).
     var api: ApiClient { ApiClient(baseUrl: serverUrl) }
+
+    private func scheduleReminders(_ t: JoinTarget, _ program: Program) {
+        var link = "cheerapp://join?event=\(t.eventId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? t.eventId)"
+        if let q = t.qrToken { link += "&qr=\(q.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? q)" }
+        let lang = Lang(rawValue: UserDefaults.standard.string(forKey: "lang") ?? "") ?? .deviceDefault
+        ShowReminders.shared.schedule(eventId: t.eventId, joinLink: link, plays: program.plays, lang: lang)
+    }
+
+    /// Skip cues of a type the fan switched off.
+    private static func gated(_ renderers: [String: CueRenderer], by perms: ActionPermissions) -> [String: CueRenderer] {
+        renderers.mapValues { render in { [weak perms] cue in (perms?.allows(cue.type) ?? true) ? render(cue) : nil } }
+    }
+
+    /// The fan changed what their phone may do: tell the server (rejoin is idempotent).
+    func permissionsChanged() {
+        guard let t = target, let userId = joinedUserId else { return }
+        let api = self.api, auth = self.auth, allowed = permissions.list
+        Task {
+            let token = await auth.accessToken(api)
+            _ = try? await api.joinEvent(t.eventId, userId: userId, userType: nil, accessToken: token, allowedActionTypes: allowed)
+        }
+    }
 
     func join(_ t: JoinTarget) {
         leave()
@@ -81,6 +111,9 @@ final class ShowViewModel: ObservableObject {
     func retry() { if let t = target { join(t) } }
 
     func leave() {
+        pushedRuns.removeAll()
+        onPushed = nil
+        if let t = target { ShowReminders.shared.cancel(eventId: t.eventId) }
         runTask?.cancel(); runTask = nil
         refreshTask?.cancel(); refreshTask = nil
         engines.values.forEach { $0.engine.stop() }
@@ -156,18 +189,25 @@ final class ShowViewModel: ObservableObject {
         // Register with the link's user type (or the event default). Best-effort: location
         // reports would create the user anyway.
         let auth = self.auth
+        let allowed = permissions.list
+        joinedUserId = rep.userId
         Task {
             let token = await auth.accessToken(api)
-            _ = try? await api.joinEvent(t.eventId, userId: rep.userId, userType: t.userType, accessToken: token)
+            _ = try? await api.joinEvent(t.eventId, userId: rep.userId, userType: t.userType, accessToken: token,
+                                         allowedActionTypes: allowed)
         }
         if let s = seat { _ = await rep.setSeat(s) }
         rep.start()
 
-        var program = try await api.getProgram(t.eventId)
+        ShowReminders.shared.requestPermission()
+        var program = merged(try await api.getProgram(t.eventId))
+        scheduleReminders(t, program)
         while program.plays.isEmpty {
             phase = .waiting(zoneId: zoneId, confidenceMs: Int((sync.confidenceMs ?? 0).rounded()))
-            try await Task.sleep(nanoseconds: Self.programPollNs)
-            program = try await api.getProgram(t.eventId)
+            // Poll every 5 s, but a pushed "run now" ends the wait at once.
+            let seen = pushedVersion
+            for _ in 0..<20 where pushedVersion == seen { try await Task.sleep(nanoseconds: Self.programPollNs / 20) }
+            program = merged(pushedVersion != seen ? program : try await api.getProgram(t.eventId))
         }
 
         let store = AssetStore(session: api.session, resolveUrl: api.resolveAssetUrl)
@@ -194,24 +234,35 @@ final class ShowViewModel: ObservableObject {
             }
             for sp in p.plays where engines[sp.scheduleId] == nil {
                 let engine = CueEngine(timeline: sp.timeline(), zoneId: { [weak self] in self?.zoneId ?? "ALL" },
-                                       serverNow: sync.serverNow, renderers: r.all())
+                                       serverNow: sync.serverNow, renderers: Self.gated(r.all(), by: permissions))
                 engines[sp.scheduleId] = (sp.version, engine)
                 engine.start()
             }
         }
         syncEngines(program)
+        onPushed = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.target == t else { return }
+                let next = self.merged(program)
+                try? await prepare(next)
+                syncEngines(next)
+                program = next
+            }
+        }
 
         // Pick up plays scheduled/edited/removed after joining. A failed refresh keeps running
         // what we have.
         refreshTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: Self.programRefreshNs)
+                // 30-40 s with random spread, so a stadium's phones don't refresh in lockstep.
+                try? await Task.sleep(nanoseconds: Self.programRefreshNs + UInt64.random(in: 0...10_000_000_000))
                 guard !Task.isCancelled, let self, self.target == t else { return }
                 do {
-                    let next = try await api.getProgram(t.eventId)
+                    let next = self.merged(try await api.getProgram(t.eventId))
                     try await prepare(next)
                     guard !Task.isCancelled else { return }
                     syncEngines(next)
+                    if next != program { scheduleReminders(t, next) }
                     program = next
                     Self.log.info("program refreshed: \(next.plays.count) runs, \(self.engines.count) engines")
                 } catch {
@@ -224,6 +275,35 @@ final class ShowViewModel: ObservableObject {
             phase = programPhase(program, now: sync.serverNow())
             try await Task.sleep(nanoseconds: 250_000_000)
         }
+    }
+
+    private func merged(_ p: Program) -> Program {
+        let known = Set(p.plays.map(\.scheduleId))
+        let cutoff = Date().timeIntervalSince1970 * 1000 - 5 * 60_000
+        let extra = pushedRuns.filter { !known.contains($0.scheduleId) && (ISOTime.epochMs($0.startAtUtc) ?? 0) > cutoff }
+        guard !extra.isEmpty else { return p }
+        let plays = (p.plays + extra).sorted { (ISOTime.epochMs($0.startAtUtc) ?? 0) < (ISOTime.epochMs($1.startAtUtc) ?? 0) }
+        return Program(eventId: p.eventId, plays: plays)
+    }
+
+    private struct LiveMessage: Decodable {
+        let type: String
+        var leadSeconds: Int?
+        var scheduledPlay: ScheduledPlay?
+    }
+
+    /// A message on the live channel: "run_now" adds the play at once and notifies the fan.
+    private func handleLive(_ text: String) {
+        guard let data = text.data(using: .utf8), let msg = try? JSONDecoder().decode(LiveMessage.self, from: data),
+              msg.type == "run_now", let sp = msg.scheduledPlay, let t = target else { return }
+        guard !pushedRuns.contains(where: { $0.scheduleId == sp.scheduleId }) else { return }
+        pushedRuns.append(sp)
+        pushedVersion += 1
+        let lang = Lang(rawValue: UserDefaults.standard.string(forKey: "lang") ?? "") ?? .deviceDefault
+        ShowReminders.shared.notifyNow(id: "runnow-\(sp.scheduleId)", title: sp.play.name,
+                                       body: lang.t("run_now_notice", sp.play.name, msg.leadSeconds ?? 10),
+                                       joinLink: "cheerapp://join?event=\(t.eventId)")
+        onPushed?()
     }
 
     /// Live while any run is playing; otherwise counting down to the next run; else ended.
@@ -250,7 +330,9 @@ final class ShowViewModel: ObservableObject {
                 Task { @MainActor in
                     guard let self, self.presence === ws else { return }
                     switch result {
-                    case .success: listen()
+                    case .success(let message):
+                        if case .string(let text) = message { self.handleLive(text) }
+                        listen()
                     case .failure:
                         try? await Task.sleep(nanoseconds: 5_000_000_000)
                         if self.presence === ws, self.target?.eventId == eventId { self.openPresence(api, eventId) }

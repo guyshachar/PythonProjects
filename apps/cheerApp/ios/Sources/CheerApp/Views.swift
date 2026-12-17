@@ -45,6 +45,7 @@ struct JoinView: View {
     @Binding var langRaw: String
     @State private var eventId = ""
     @State private var showServer = false
+    @State private var showPerms = false
     @State private var server = ""
     @State private var error: String?
     @State private var scanning = false
@@ -91,6 +92,8 @@ struct JoinView: View {
                 }
 
                 Spacer().frame(height: 32)
+                Button(lang.t("perm_title")) { showPerms = true }.foregroundStyle(muted)
+                    .padding(.bottom, 8)
                 Button(lang.t("advanced")) { showServer.toggle() }.foregroundStyle(muted)
                 if showServer {
                     TextField(lang.t("server_url"), text: $server)
@@ -108,6 +111,7 @@ struct JoinView: View {
         }
         .background(appBackground.ignoresSafeArea())
         .onAppear { server = vm.serverUrl }
+        .sheet(isPresented: $showPerms) { ActionPermissionsSheet(perms: vm.permissions, lang: lang) }
         .fullScreenCover(isPresented: $scanning) {
             QRScannerSheet(lang: lang) { code in
                 scanning = false
@@ -134,6 +138,7 @@ struct ShowView: View {
     let lang: Lang
     @Binding var langRaw: String
     @State private var showSeat = false
+    @State private var showPerms = false
 
     init(vm: ShowViewModel, lang: Lang, langRaw: Binding<String>) {
         self.vm = vm
@@ -164,6 +169,9 @@ struct ShowView: View {
                 if vm.backgroundedWarning { Text(lang.t("backgrounded_warning")).font(.system(size: 13)).foregroundStyle(warn) }
                 HStack(spacing: 18) {
                     Button(seatLabel) { showSeat = true }.foregroundStyle(accent)
+                    Button { showPerms = true } label: { Image(systemName: "slider.horizontal.3") }
+                        .foregroundStyle(accent)
+                        .accessibilityLabel(lang.t("perm_title"))
                     Button(lang.t("leave")) { vm.leave() }.foregroundStyle(.white.opacity(0.7))
                     if case .failed = vm.phase { Button(lang.t("retry")) { vm.retry() }.foregroundStyle(accent) }
                 }
@@ -175,6 +183,7 @@ struct ShowView: View {
             .background(Color.black.opacity(0.6))
         }
         .sheet(isPresented: $showSeat) { SeatSheet(vm: vm, lang: lang) }
+        .sheet(isPresented: $showPerms) { ActionPermissionsSheet(perms: vm.permissions, lang: lang) { vm.permissionsChanged() } }
     }
 
     private var seatLabel: String {

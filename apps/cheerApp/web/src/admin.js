@@ -16,7 +16,8 @@ import { ApiClient } from "./apiClient.js";
 import { AuthSession } from "./authSession.js";
 import { SUPPORTED_LANGS, applyLangToDocument, detectLang, saveLang, t } from "./i18n.js";
 
-const API_BASE = window.CHEERAPP_API_BASE || "http://localhost:5100";
+// Served by the API itself (/web/ in production) -> same origin; the local dev server (:8080) -> :5100.
+const API_BASE = window.CHEERAPP_API_BASE || (location.pathname.startsWith("/web/") ? location.origin : "http://localhost:5100");
 const POLL_MS = 5000;
 
 const CLIENT_TYPES = ["team", "club", "theater", "stadium"];
@@ -123,6 +124,7 @@ function render() {
   if (view === "plays") renderPlays();
   if (view === "clients") renderClients();
   if (view === "admins") loadAdmins();
+  if (view === "policies") loadPolicies();
   if (openEventId) renderDrawer();
 }
 
@@ -329,7 +331,26 @@ function programNodes(summary) {
     },
     L("adminSchedule")
   );
-  nodes.push(plays.length ? el("div", { class: "sched" }, select, when, add) : el("p", { class: "sub" }, L("adminNoPlaysInLibrary")), msg);
+  // Run now: starts in 10 s; phones on the live channel are notified immediately.
+  const runNow = el(
+    "button",
+    {
+      type: "button",
+      class: "btn small",
+      onclick: async () => {
+        msg.textContent = "";
+        try {
+          const r = await api.runNow(summary.eventId, select.value, 10);
+          msg.textContent = L("adminRunNowDone", r.phonesNotified);
+          await refresh();
+        } catch (err) {
+          msg.textContent = L("errorPrefix", err.message);
+        }
+      },
+    },
+    L("adminRunNow")
+  );
+  nodes.push(plays.length ? el("div", { class: "sched" }, select, when, add, runNow) : el("p", { class: "sub" }, L("adminNoPlaysInLibrary")), msg);
   return nodes;
 }
 
@@ -434,6 +455,10 @@ function crowdNodes() {
     legend,
     ...c.zones.map((z) => zoneRow(z.label, z.devices, z.bySource)),
     c.unassigned ? zoneRow(L("adminSrcNone"), c.unassigned, { none: c.unassigned }) : null,
+    c.allowByActionType
+      ? el("p", { class: "sub" }, L("adminCrowdAllow"),
+          Object.entries(c.allowByActionType).map(([type, n]) => `${L(`perm_${type}`)} ${n}`).join(" · "))
+      : null,
     crowdMap(c),
   ].filter(Boolean);
 }
@@ -805,6 +830,43 @@ form.addEventListener("submit", async (ev) => {
 });
 
 // --- Admins ---------------------------------------------------------------------
+
+const POLICY_ACTION_TYPES = ["screen_paint", "flash", "photo", "video", "audio"];
+
+async function loadPolicies() {
+  $("policiesError").textContent = "";
+  try {
+    const policies = await api.listEventTypePolicies();
+    $("policyHead").replaceChildren(
+      el("tr", {}, el("th", {}, L("adminColType")), ...POLICY_ACTION_TYPES.map((type) => el("th", {}, L(`perm_${type}`))))
+    );
+    $("policyRows").replaceChildren(
+      ...policies.map((p) =>
+        el(
+          "tr",
+          {},
+          el("td", {}, L(`eventType_${p.eventType}`)),
+          ...POLICY_ACTION_TYPES.map((type) => {
+            const box = el("input", { type: "checkbox" });
+            box.checked = p.allowedActionTypes.includes(type);
+            box.addEventListener("change", async () => {
+              const next = POLICY_ACTION_TYPES.filter((t) => (t === type ? box.checked : p.allowedActionTypes.includes(t)));
+              try {
+                p.allowedActionTypes = (await api.saveEventTypePolicy(p.eventType, next)).allowedActionTypes;
+              } catch (err) {
+                box.checked = !box.checked;
+                $("policiesError").textContent = err.message;
+              }
+            });
+            return el("td", {}, box);
+          })
+        )
+      )
+    );
+  } catch (err) {
+    $("policiesError").textContent = err.message;
+  }
+}
 
 async function loadAdmins() {
   try {

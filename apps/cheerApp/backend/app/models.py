@@ -145,6 +145,19 @@ class ScheduleRequest(BaseModel):
     startAtUtc: datetime
 
 
+class RunNowRequest(BaseModel):
+    playId: str
+    # Seconds between the tap and the play starting: phones are told immediately ("starts in 10
+    # seconds") and need a moment to add it.
+    leadSeconds: int = Field(default=10, ge=5, le=120)
+
+
+class RunNowResult(BaseModel):
+    scheduleId: str
+    startAtUtc: datetime
+    phonesNotified: int  # phones connected to the event's live channel right now
+
+
 class EventPlay(BaseModel):
     """One scheduled run of a play within an event."""
     scheduleId: str
@@ -172,6 +185,8 @@ class JoinRequest(BaseModel):
     hardware id or account (privacy rule in docs/LOCATION_ID.md)."""
     userId: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     userType: UserType | None = None  # None -> the event's defaultUserType
+    # What the fan lets their phone do (app setting). None -> unchanged (every type on first join).
+    allowedActionTypes: list[ActionType] | None = None
 
 
 class EventUser(BaseModel):
@@ -182,6 +197,7 @@ class EventUser(BaseModel):
     source: str
     joinedAt: datetime
     lastSeenAt: datetime
+    allowedActionTypes: list[ActionType] | None = None  # None = every type
 
 
 # --- Admin monitoring --------------------------------------------------------
@@ -314,5 +330,21 @@ class Crowd(BaseModel):
     unassigned: int
     outsideVenue: int
     byUserType: dict[str, int]
+    # Joined phones whose fan allows each action type (the rest switched it off in the app).
+    allowByActionType: dict[str, int] = Field(default_factory=dict)
     zones: list[CrowdZone]
     points: list[CrowdPoint]
+
+
+# --- Event-type action policy ------------------------------------------------
+
+class EventTypePolicy(BaseModel):
+    """Which action types plays may use in this kind of event (e.g. opera: no flash or audio).
+    Fans can switch off more on their own phone (JoinRequest.allowedActionTypes)."""
+    eventType: EventType
+    allowedActionTypes: list[ActionType]
+    isDefault: bool = False  # true until an admin saves it
+
+
+class EventTypePolicyUpdate(BaseModel):
+    allowedActionTypes: list[ActionType]

@@ -518,7 +518,10 @@ async def otp_verify(body: CodeVerify, ids: tuple[str, str] = Depends(_identifie
         await session.delete(pending)
         await session.commit()
         raise HTTPException(status_code=429, detail="Too many attempts - request a new code")
-    if (pending.client_identifier, pending.session_identifier) != (client_id, session_id) or not hmac.compare_digest(
+    # Bound to the device that asked for it (client identifier), not to one login attempt: an
+    # app that starts a new attempt (e.g. a resend refused by the cooldown) must still be able to
+    # use the code that was actually sent.
+    if pending.client_identifier != client_id or not hmac.compare_digest(
         pending.code_hash, _hash_code(mobile, code)
     ):
         pending.attempts += 1

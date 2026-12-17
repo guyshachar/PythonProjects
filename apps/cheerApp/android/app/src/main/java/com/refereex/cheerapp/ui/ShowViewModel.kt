@@ -11,6 +11,9 @@ import androidx.lifecycle.viewModelScope
 import com.refereex.cheerapp.BuildConfig
 import com.refereex.cheerapp.assets.AssetStore
 import com.refereex.cheerapp.auth.AccountInfo
+import com.refereex.cheerapp.reminders.ShowReminders
+import com.refereex.cheerapp.model.ScheduledPlay
+import com.refereex.cheerapp.engine.CueRenderer
 import com.refereex.cheerapp.auth.AuthStore
 import com.refereex.cheerapp.auth.PairingExpiredException
 import com.refereex.cheerapp.engine.CueEngine
@@ -38,6 +41,9 @@ import kotlin.math.roundToInt
 enum class SeatFeedback { Saving, Recognized, NotRecognized, Offline }
 
 enum class SignInError { Expired }
+
+/** Action types a fan can switch off, in display order. */
+val ACTION_TYPES = listOf("screen_paint", "flash", "photo", "video", "audio")
 
 /** Sign-in dialog progress. errorText is a server message (already readable). */
 data class SignInState(
@@ -95,6 +101,68 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     val stage = StageState()
+
+    // --- What the fan lets their phone do ---------------------------------------------
+    // The event type already limits what plays may use (server policy); this is the fan's own
+    // choice on top. Switched-off cue types are skipped here, and the choice is reported on join.
+    var allowedActionTypes by mutableStateOf(
+        prefs.getStringSet("allowedActionTypes", null)?.intersect(ACTION_TYPES.toSet()) ?: ACTION_TYPES.toSet()
+    )
+        private set
+    private var joinedUserId: String? = null
+
+    // "Run now" plays pushed over the live channel (the program endpoint is edge-cached, so a
+    // refresh could see them up to ~40 s late); merged into every program until they're over.
+    private val pushedRuns = mutableListOf<ScheduledPlay>()
+    private var pushedVersion by mutableStateOf(0)
+    private var onPushed: (() -> Unit)? = null
+    private val liveJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+
+    private fun merged(p: Program): Program {
+        val known = p.plays.map { it.scheduleId }.toSet()
+        val cutoff = System.currentTimeMillis() - 5 * 60_000
+        val extra = pushedRuns.filter { it.scheduleId !in known && Instant.parse(it.startAtUtc).toEpochMilli() > cutoff }
+        if (extra.isEmpty()) return p
+        return p.copy(plays = (p.plays + extra).sortedBy { Instant.parse(it.startAtUtc).toEpochMilli() })
+    }
+
+    @kotlinx.serialization.Serializable
+    private data class LiveMessage(val type: String, val leadSeconds: Int = 10, val scheduledPlay: ScheduledPlay? = null)
+
+    /** A message on the live channel: "run_now" adds the play at once and notifies the fan. */
+    private fun handleLive(text: String) {
+        val msg = runCatching { liveJson.decodeFromString(LiveMessage.serializer(), text) }.getOrNull() ?: return
+        val sp = msg.scheduledPlay ?: return
+        val t = target ?: return
+        if (msg.type != "run_now" || pushedRuns.any { it.scheduleId == sp.scheduleId }) return
+        pushedRuns += sp
+        pushedVersion++
+        val app = getApplication<Application>()
+        ShowReminders.post(app, "runnow-${sp.scheduleId}", sp.play.name,
+            app.getString(com.refereex.cheerapp.R.string.run_now_notice, sp.play.name, msg.leadSeconds),
+            "cheerapp://join?event=${java.net.URLEncoder.encode(t.eventId, "UTF-8")}")
+        onPushed?.invoke()
+    }
+
+    fun setActionAllowed(type: String, allowed: Boolean) {
+        allowedActionTypes = if (allowed) allowedActionTypes + type else allowedActionTypes - type
+        prefs.edit().putStringSet("allowedActionTypes", allowedActionTypes).apply()
+        val t = target ?: return
+        val userId = joinedUserId ?: return
+        viewModelScope.launch {
+            val api = ApiClient(serverUrl)
+            runCatching { api.joinEvent(t.eventId, userId, null, auth.accessToken(api), allowedList()) }
+        }
+    }
+
+    /** Reminders 3 min and 30 s before each upcoming show; tapping one reopens this event. */
+    private fun scheduleReminders(t: JoinTarget, program: Program) {
+        val enc = { v: String -> java.net.URLEncoder.encode(v, "UTF-8") }
+        val link = "cheerapp://join?event=${enc(t.eventId)}" + (t.qrToken?.let { "&qr=${enc(it)}" } ?: "")
+        ShowReminders.schedule(getApplication(), t.eventId, link, program.plays)
+    }
+
+    private fun allowedList() = ACTION_TYPES.filter { it in allowedActionTypes }
 
     // --- Optional fan sign-in (auth/AuthStore.kt) ---------------------------------------
     private val auth = AuthStore(app)
@@ -217,6 +285,9 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
     fun retry() = target?.let(::join)
 
     fun leave() {
+        pushedRuns.clear()
+        onPushed = null
+        target?.let { ShowReminders.cancel(getApplication(), it.eventId) }
         job?.cancel()
         job = null
         engines.values.forEach { it.second.stop() }
@@ -309,20 +380,24 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
         }.also { rep ->
             // Register as a participant with the link's user type (or the event default).
             // Best-effort: location reports would create the user anyway.
+            joinedUserId = rep.userId
             viewModelScope.launch {
                 val token = auth.accessToken(api)
                 account = auth.account
-                runCatching { api.joinEvent(t.eventId, rep.userId, t.userType, token) }
+                runCatching { api.joinEvent(t.eventId, rep.userId, t.userType, token, allowedList()) }
             }
             seat?.let { s -> rep.setSeat(s) }
             rep.start(viewModelScope)
         }
 
-        var program = api.getProgram(t.eventId)
+        var program = merged(api.getProgram(t.eventId))
+        scheduleReminders(t, program)
         while (program.plays.isEmpty()) {
             phase = Phase.WaitingForShow(zoneId, sync.confidenceMs?.roundToInt(), published = false)
-            delay(PROGRAM_POLL_MS)
-            program = api.getProgram(t.eventId)
+            // Poll every few seconds, but a pushed "run now" ends the wait at once.
+            val seen = pushedVersion
+            repeat(20) { if (pushedVersion == seen) delay(PROGRAM_POLL_MS / 20) }
+            program = merged(if (pushedVersion != seen) program else api.getProgram(t.eventId))
         }
 
         val store = AssetStore(getApplication(), api.http, api::resolveAssetUrl).also { assets = it }
@@ -344,22 +419,36 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
             }
             for (sp in p.plays) {
                 if (sp.scheduleId in engines) continue
-                val engine = CueEngine(sp.timeline(), { zoneId }, sync::serverNow, r.all())
+                val gated = r.all().mapValues { (_, render) ->
+                    CueRenderer { cue -> if (cue.type in allowedActionTypes || cue.type !in ACTION_TYPES) render.fire(cue) else null }
+                }
+                val engine = CueEngine(sp.timeline(), { zoneId }, sync::serverNow, gated)
                 engines[sp.scheduleId] = sp.version to engine
                 engine.start(viewModelScope)
             }
         }
         sync(program)
+        onPushed = {
+            viewModelScope.launch {
+                if (target != t) return@launch
+                val next = merged(program)
+                runCatching { prepare(next) }
+                sync(next)
+                program = next
+            }
+        }
 
         // Pick up plays scheduled/edited/removed after joining. A failed refresh keeps running
         // what we have.
         viewModelScope.launch {
             while (isActive && target == t) {
-                delay(PROGRAM_REFRESH_MS)
+                // 30-40 s with random spread, so a stadium's phones don't refresh in lockstep.
+                delay(PROGRAM_REFRESH_MS + kotlin.random.Random.nextLong(0, 10_000))
                 runCatching {
-                    val next = api.getProgram(t.eventId)
+                    val next = merged(api.getProgram(t.eventId))
                     prepare(next)
                     sync(next)
+                    if (next != program) scheduleReminders(t, next)
                     program = next
                     Log.i(TAG, "program refreshed: ${next.plays.size} runs, ${engines.size} engines")
                 }.onFailure { Log.w(TAG, "program refresh failed", it) }
@@ -387,12 +476,22 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Reconnects quietly every 5s; presence is for the admin's device count only. */
     private inner class PresenceListener(private val api: ApiClient, private val eventId: String) : WebSocketListener() {
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            viewModelScope.launch { if (presence === webSocket) handleLive(text) }
+        }
+        // The server closing (e.g. a redeploy) arrives as onClosing; answer it and reconnect, or
+        // onClosed never comes and the phone silently stops getting "run now" pushes.
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+            reconnect(webSocket)
+        }
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = reconnect(webSocket)
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = reconnect(webSocket)
 
         private fun reconnect(old: WebSocket) {
             viewModelScope.launch {
                 delay(5000)
+                // presence === old also stops a second reconnect (onClosing then onClosed).
                 if (presence === old && target?.eventId == eventId) presence = api.openPresence(eventId, this@PresenceListener)
             }
         }

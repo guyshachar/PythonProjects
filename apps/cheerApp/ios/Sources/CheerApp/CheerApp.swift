@@ -8,6 +8,13 @@ struct CheerAppMain: App {
     var body: some Scene {
         WindowGroup {
             RootView(vm: vm)
+                // Show reminders (ShowReminders.swift): a tap opens the app and rejoins the event.
+                .task {
+                    ShowReminders.shared.install()
+                    ShowReminders.shared.onOpen = { link in
+                        if let t = JoinLink.parse(link), vm.target?.eventId != t.eventId { vm.join(t) }
+                    }
+                }
                 // Join links: cheerapp://join?event=...&qr=... (also seat links, see JoinLink).
                 .onOpenURL { url in
                     if let t = JoinLink.parse(url.absoluteString) { vm.join(t) }

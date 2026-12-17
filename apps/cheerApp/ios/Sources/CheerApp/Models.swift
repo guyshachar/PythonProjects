@@ -184,7 +184,7 @@ struct Timeline: Equatable {
     let cues: [Cue]
 }
 
-struct JoinRequest: Codable { let userId: String; var userType: String? }
+struct JoinRequest: Codable { let userId: String; var userType: String?; var allowedActionTypes: [String]? = nil }
 struct EventUser: Codable { let eventId: String; let userId: String; let userType: String }
 struct TimeResponse: Codable { let t1: Int64; let t2: Int64 }
 struct CheckinRequest: Codable { let qrToken: String }

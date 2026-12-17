@@ -4,6 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>CheerApp — Admin</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <style>
     :root {
       --bg: #0b0d10; --panel: #14181d; --panel-2: #1b2027; --line: #262c35;
@@ -162,6 +165,7 @@
       <button type="button" role="tab" data-view="events" aria-selected="true" data-i18n="adminTabEvents">Events</button>
       <button type="button" role="tab" data-view="plays" aria-selected="false" data-i18n="adminTabPlays">Plays</button>
       <button type="button" role="tab" data-view="clients" aria-selected="false" data-i18n="adminTabClients">Clients</button>
+      <button type="button" role="tab" data-view="policies" aria-selected="false" data-i18n="adminTabPolicies">Effects</button>
       <button type="button" role="tab" data-view="admins" aria-selected="false" data-i18n="adminTabAdmins">Admins</button>
     </nav>
     <span id="updated"></span>
@@ -233,6 +237,18 @@
     </section>
 
     <!-- Clients -->
+    <section class="view" id="view-policies" hidden>
+      <div class="sectionHead">
+        <h2 data-i18n="adminPoliciesTitle">Effects allowed by event type</h2>
+      </div>
+      <p class="sub" data-i18n="adminPoliciesHint">Plays that use a switched-off effect can't be scheduled in that kind of event, and phones skip it in plays already scheduled. Fans can switch off more effects on their own phone.</p>
+      <table>
+        <thead id="policyHead"></thead>
+        <tbody id="policyRows"></tbody>
+      </table>
+      <span class="msg err" id="policiesError" style="color:var(--danger)"></span>
+    </section>
+
     <section class="view" id="view-admins" hidden>
       <div class="sectionHead">
         <h2 data-i18n="adminAdminsTitle">Admins</h2>

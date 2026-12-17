@@ -4,6 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>CheerApp — sync demo</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <style>
     html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
     #stage { position: fixed; inset: 0; background: #000; transition: background 40ms linear; }
@@ -23,7 +26,16 @@
       border-radius: 4px; padding: 2px 8px; cursor: pointer;
     }
     #langSwitch button[aria-pressed="true"] { background: #0f0; color: #000; }
-    #seatBtn {
+    #effectsPanel {
+      position: fixed; top: 44px; left: 12px; right: 12px; z-index: 3; display: none;
+      background: #111; border: 1px solid #0f0; border-radius: 10px; padding: 14px;
+      font: 14px/1.4 -apple-system, system-ui, sans-serif; color: #ddd;
+    }
+    #effectsPanel.open { display: block; }
+    #effectsList label { display: block; padding: 6px 0; }
+    #effectsFooter { font-size: 12px; color: #8a8; margin: 8px 0; }
+    #effectsPanel button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid #0f0; background: transparent; color: #0f0; }
+    #seatBtn, #effectsBtn {
       font: inherit; color: #0f0; background: transparent; border: 1px solid #0f0;
       border-radius: 4px; padding: 2px 8px; cursor: pointer; flex: 0 0 auto;
     }
@@ -55,6 +67,7 @@
   <div id="topBar">
     <div id="status">Loading…</div>
     <button type="button" id="seatBtn">My seat</button>
+    <button type="button" id="effectsBtn">Effects</button>
     <div id="langSwitch">
       <button type="button" data-lang="en">EN</button>
       <button type="button" data-lang="he">עב</button>
@@ -76,6 +89,12 @@
     </div>
     <div id="seatMsg"></div>
   </form>
+  <div id="effectsPanel">
+    <strong id="effectsTitle">What my phone may do</strong>
+    <div id="effectsList"></div>
+    <div id="effectsFooter"></div>
+    <button type="button" id="effectsClose">Close</button>
+  </div>
   <div id="joinGate"><button id="joinBtn">Tap to join the show</button></div>
   <script type="module" src="./src/main.js"></script>
 </body>

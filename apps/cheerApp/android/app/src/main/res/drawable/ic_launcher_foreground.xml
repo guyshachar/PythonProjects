@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- Placeholder icon: a grid of crowd "pixels" with a lit centre. Replace before a Play
-     Store listing. -->
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp" android:height="108dp"
-    android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#3A4350" android:pathData="M36,36h10v10h-10z M49,36h10v10h-10z M62,36h10v10h-10z M36,49h10v10h-10z M62,49h10v10h-10z M36,62h10v10h-10z M49,62h10v10h-10z M62,62h10v10h-10z" />
-    <path android:fillColor="#2EE66B" android:pathData="M49,49h10v10h-10z" />
-</vector>

@@ -60,4 +60,21 @@
     <string name="sign_in_expired">ניסיון הכניסה פג. נסו שוב.</string>
     <string name="signed_in_as">מחובר/ת כ-%1$s</string>
     <string name="sign_out">יציאה</string>
+    <string name="perm_title">מה הטלפון שלי יכול לעשות</string>
+    <string name="perm_short">אפקטים</string>
+    <string name="perm_footer">אפקטים כבויים לא יופעלו בטלפון הזה. יש אירועים שלא משתמשים בכל האפקטים.</string>
+    <string name="perm_screen_paint">צבעי מסך</string>
+    <string name="perm_screen_paint_hint">מילוי המסך בצבעי המופע</string>
+    <string name="perm_flash">פנס</string>
+    <string name="perm_flash_hint">הבהוב של פנס המצלמה</string>
+    <string name="perm_photo">תמונות</string>
+    <string name="perm_photo_hint">הצגת תמונות על המסך</string>
+    <string name="perm_video">וידאו</string>
+    <string name="perm_video_hint">הפעלת קטעי וידאו</string>
+    <string name="perm_audio">צליל</string>
+    <string name="perm_audio_hint">השמעת צליל ברמקול</string>
+    <string name="reminder_channel">תזכורות למופעים</string>
+    <string name="reminder_3min">%1$s מתחיל בעוד 3 דקות. פתחו את CheerApp והשאירו את המסך דולק.</string>
+    <string name="reminder_30s">%1$s מתחיל בעוד 30 שניות! פתחו את CheerApp עכשיו.</string>
+    <string name="run_now_notice">%1$s מתחיל בעוד %2$d שניות! פתחו את CheerApp עכשיו.</string>
 </resources>

@@ -357,6 +357,14 @@ async def users_by_type(session: AsyncSession, event_id: str) -> dict[str, int]:
     return {t: n for t, n in rows}
 
 
+async def users_allowing(session: AsyncSession, event_id: str, types: list[str]) -> dict[str, int]:
+    """Joined phones per action type whose fan allows it (NULL preference = allows everything)."""
+    prefs = (await session.execute(
+        select(EventUserORM.allowed_action_types).where(EventUserORM.event_id == event_id)
+    )).scalars().all()
+    return {t: sum(1 for p in prefs if p is None or t in p) for t in types}
+
+
 async def purge_stale_users(session: AsyncSession, older_than: datetime) -> None:
     await session.execute(delete(EventUserORM).where(EventUserORM.updated_at < older_than))
     await session.commit()

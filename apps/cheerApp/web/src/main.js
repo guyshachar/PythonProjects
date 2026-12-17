@@ -1,3 +1,4 @@
+import { ACTION_TYPES, allowedActionTypes, setActionAllowed } from "./actionPermissions.js";
 import { ApiClient } from "./apiClient.js";
 import { TimeSync } from "./timeSync.js";
 import { ProgramRunner } from "./programRunner.js";
@@ -29,7 +30,8 @@ import { SUPPORTED_LANGS, applyLangToDocument, detectLang, saveLang, t } from ".
 // time with no network to blame — confirmed via a live-browser test
 // (NotAllowedError from a bare page-load with no click).
 
-const API_BASE = window.CHEERAPP_API_BASE || "http://localhost:5100";
+// Served by the API itself (/web/ in production) -> same origin; the local dev server (:8080) -> :5100.
+const API_BASE = window.CHEERAPP_API_BASE || (location.pathname.startsWith("/web/") ? location.origin : "http://localhost:5100");
 const PROGRAM_POLL_INTERVAL_MS = 5000; // while nothing is scheduled yet
 const PROGRAM_REFRESH_MS = 30_000; // once running
 
@@ -164,6 +166,37 @@ function removeJoinGate() {
  * screen can count connected devices (backend EventSummary.connectedDevices).
  * Presence only — the show never depends on it (docs/ARCHITECTURE.md §4),
  * so failures just retry quietly in the background. */
+// --- "Run now" pushed over the live channel ---------------------------------
+// The admin's Run now starts a play in ~10 s; the server pushes it here at once (the program
+// endpoint is edge-cached, so a refresh could see it up to ~40 s late). Pushed runs are merged
+// into every program we use until they've finished.
+const pushedRuns = [];
+let onPushed = () => {};
+
+function mergePushed(program) {
+  const known = new Set(program.plays.map((sp) => sp.scheduleId));
+  const cutoff = Date.now() - 5 * 60_000;
+  const extra = pushedRuns.filter((sp) => !known.has(sp.scheduleId) && Date.parse(sp.startAtUtc) > cutoff);
+  if (!extra.length) return program;
+  const plays = [...program.plays, ...extra].sort((a, b) => Date.parse(a.startAtUtc) - Date.parse(b.startAtUtc));
+  return { ...program, plays };
+}
+
+function handleLiveMessage(raw) {
+  let msg;
+  try {
+    msg = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (msg?.type !== "run_now" || !msg.scheduledPlay) return;
+  const sp = msg.scheduledPlay;
+  if (!pushedRuns.some((p) => p.scheduleId === sp.scheduleId)) pushedRuns.push(sp);
+  const text = t(lang, "runNowNotice", sp.play.name);
+  if ("Notification" in window && Notification.permission === "granted" && document.hidden) new Notification(text);
+  onPushed();
+}
+
 function keepPresence(eventId) {
   const wsUrl = `${API_BASE.replace(/^http/, "ws")}/events/${encodeURIComponent(eventId)}/live?role=fan`;
   let ws = null;
@@ -177,6 +210,7 @@ function keepPresence(eventId) {
       return;
     }
     ws.addEventListener("close", () => setTimeout(connect, 5000));
+    ws.addEventListener("message", (e) => handleLiveMessage(e.data));
   };
   connect();
   return () => {
@@ -188,10 +222,14 @@ function keepPresence(eventId) {
 /** Poll the program until at least one play is scheduled. */
 async function waitForProgram(api, eventId, onWaiting) {
   for (;;) {
-    const program = await api.getProgram(eventId);
+    const program = mergePushed(await api.getProgram(eventId));
     if (program.plays.length) return program;
     onWaiting();
-    await new Promise((resolve) => setTimeout(resolve, PROGRAM_POLL_INTERVAL_MS));
+    // A pushed "run now" ends the wait at once.
+    await new Promise((resolve) => {
+      setTimeout(resolve, PROGRAM_POLL_INTERVAL_MS);
+      onPushed = resolve;
+    });
   }
 }
 
@@ -217,7 +255,9 @@ async function main() {
   setStatus(t(lang, "joined", event.name));
   // Register as a participant (anonymous per-event id). Best-effort: the show
   // doesn't depend on it, and location reports would create the user anyway.
-  api.joinEvent(eventId, userIdFor(eventId), ["fans", "supporters", "public_crowd"].includes(userType) ? userType : null).catch(() => {});
+  api.joinEvent(eventId, userIdFor(eventId), ["fans", "supporters", "public_crowd"].includes(userType) ? userType : null,
+    allowedActionTypes()).catch(() => {});
+  setupEffects(lang, () => api.joinEvent(eventId, userIdFor(eventId), null, allowedActionTypes()).catch(() => {}));
   const stopPresence = keepPresence(eventId);
   const timeSync = new TimeSync(`${API_BASE}/time`);
   const timeSyncStarted = timeSync.start();
@@ -284,19 +324,26 @@ async function main() {
   await wakeLock.start();
 
   runner.sync(program);
+  onPushed = async () => {
+    const next = mergePushed(program);
+    await runner.prepare(next);
+    runner.sync(next);
+    program = next;
+  };
+  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
 
   // Pick up plays scheduled/edited/removed after joining. A failed refresh
   // (network, or an asset that won't download) keeps running what we have.
   const refreshTimer = setInterval(async () => {
     try {
-      const next = await api.getProgram(eventId);
+      const next = mergePushed(await api.getProgram(eventId));
       await runner.prepare(next);
       runner.sync(next);
       program = next;
     } catch (err) {
       console.warn("program refresh failed", err);
     }
-  }, PROGRAM_REFRESH_MS);
+  }, PROGRAM_REFRESH_MS + Math.floor(Math.random() * 10_000)); // per-phone 30-40 s, so a crowd doesn't refresh in lockstep
 
   const foregroundReminder = t(lang, "foregroundReminder");
   const updateStatus = () => {
@@ -325,3 +372,25 @@ main().catch((err) => {
   setStatus(t(lang, "errorPrefix", err.message));
   console.error(err);
 });
+
+
+/** "Effects" button + panel: the fan's on/off per effect type. */
+function setupEffects(lang, onChange) {
+  const btn = document.getElementById("effectsBtn");
+  const panel = document.getElementById("effectsPanel");
+  btn.textContent = t(lang, "permShort");
+  document.getElementById("effectsTitle").textContent = t(lang, "permTitle");
+  document.getElementById("effectsFooter").textContent = t(lang, "permFooter");
+  document.getElementById("effectsClose").textContent = t(lang, "seatClose");
+  const list = document.getElementById("effectsList");
+  const allowed = new Set(allowedActionTypes());
+  list.replaceChildren(...ACTION_TYPES.map((type) => {
+    const label = document.createElement("label");
+    const box = Object.assign(document.createElement("input"), { type: "checkbox", checked: allowed.has(type) });
+    box.addEventListener("change", () => { setActionAllowed(type, box.checked); onChange(); });
+    label.append(box, " ", t(lang, `perm_${type}`));
+    return label;
+  }));
+  btn.onclick = () => panel.classList.toggle("open");
+  document.getElementById("effectsClose").onclick = () => panel.classList.remove("open");
+}

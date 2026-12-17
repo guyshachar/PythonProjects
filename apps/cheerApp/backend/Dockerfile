@@ -13,6 +13,9 @@ COPY backend/alembic.ini .
 COPY backend/alembic ./alembic
 COPY backend/app ./app
 COPY backend/scripts ./scripts
+# Web fan page + admin screen, served at /web/ (app/main.py).
+COPY web /srv/web
+ENV CHEERAPP_WEB_DIR=/srv/web
 RUN mkdir -p assets_store
 
 EXPOSE 5100

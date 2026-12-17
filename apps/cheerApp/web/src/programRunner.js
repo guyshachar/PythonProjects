@@ -12,6 +12,7 @@
  * pre-fetched and an engine started; runs no longer in the program are stopped.
  * So plays scheduled after a fan joined are picked up without a reload.
  */
+import { gate } from "./actionPermissions.js";
 import { CueEngine, colorRenderer, flashRenderer, imageRenderer, mediaRenderer, videoRenderer } from "./cueEngine.js";
 
 const assetKey = (playId, assetId) => `${playId}/${assetId}`;
@@ -107,13 +108,13 @@ export class ProgramRunner {
     const mediaElFor = (assetId) => entry(assetId)?.mediaEl;
     return new CueEngine({ startAtUtc: sp.startAtUtc, cues: sp.play.actions }, this.timeSync, {
       zoneId: this.zoneOf,
-      renderers: {
+      renderers: gate({
         flash: flashRenderer(this.stage),
         screen_paint: colorRenderer(this.stage),
         photo: imageRenderer(this.stage, (assetId) => entry(assetId)?.objectUrl),
         video: videoRenderer(mediaElFor),
         audio: mediaRenderer(mediaElFor),
-      },
+      }),
       onVisibilityChange: this.onVisibilityChange,
     });
   }

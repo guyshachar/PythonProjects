@@ -8,6 +8,8 @@ plus Event → Users (anonymous participants). See app/models.py.
 from __future__ import annotations
 
 import json
+import hashlib
+import os
 import secrets
 import time
 from collections import Counter
@@ -15,14 +17,14 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from jsonschema import Draft202012Validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import auth, demo_loop
+from app import auth, demo_loop, policies
 from app import location as loc
 from app.auth import CurrentUser, optional_user, require_admin
 from app import repository as repo
@@ -38,6 +40,10 @@ from app.models import (
     Event,
     EventPlay,
     EventSummary,
+    EventTypePolicy,
+    EventTypePolicyUpdate,
+    RunNowRequest,
+    RunNowResult,
     EventUser,
     JoinRequest,
     LocationReport,
@@ -91,6 +97,13 @@ app.add_middleware(
 app.include_router(auth.router)
 
 app.mount("/assets", StaticFiles(directory=_ASSETS_DIR), name="assets")
+
+# The web fan page and admin screen (../web), when present - the production image copies them
+# to /srv/web: https://api-cheerapp.refereex.com/web/ and /web/admin.html. Same origin as the
+# API, so the pages call it directly.
+_WEB_DIR = Path(os.environ.get("CHEERAPP_WEB_DIR", Path(__file__).resolve().parents[2] / "web"))
+if _WEB_DIR.is_dir():
+    app.mount("/web", StaticFiles(directory=_WEB_DIR, html=True), name="web")
 
 
 def _now() -> datetime:
@@ -213,6 +226,12 @@ async def update_play(play_id: str, body: Play, session: AsyncSession = Depends(
     conflicts = {e.eventId: c for e in await repo.events_scheduling(session, play_id) if (c := _zone_conflicts(play, e))}
     if conflicts:
         raise HTTPException(status_code=422, detail=f"zones missing in events that schedule this play: {conflicts}")
+    blocked = {}
+    for e in await repo.events_scheduling(session, play_id):
+        if b := policies.blocked_types(play, await policies.allowed_for(session, e.eventType)):
+            blocked[e.eventId] = b
+    if blocked:
+        raise HTTPException(status_code=422, detail=f"action types not allowed in events that schedule this play: {blocked}")
     return await repo.replace_play(session, play)
 
 
@@ -246,9 +265,26 @@ async def create_event(event: Event, session: AsyncSession = Depends(get_session
         raise HTTPException(status_code=409, detail=f"event {event.eventId!r} already exists")
 
 
+# --- Edge caching (crowd scale) ----------------------------------------------
+# What every phone in an event fetches - the event and its program - is identical for all of
+# them, so Cloudflare's edge serves it (cache rule on /events/*/program, see
+# docs/ARCHITECTURE.md "Scale"). A short shared TTL keeps edits visible within seconds; the
+# ETag lets the edge (and phones) revalidate with a 304 instead of a full body.
+EDGE_CACHE_CONTROL = "public, max-age=5, s-maxage=10, stale-while-revalidate=30"
+
+
+def _cacheable(request: Request, model) -> Response:
+    body = model.model_dump_json().encode()
+    etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+    headers = {"ETag": etag, "Cache-Control": EDGE_CACHE_CONTROL}
+    if etag in [t.strip() for t in request.headers.get("if-none-match", "").split(",")]:
+        return Response(status_code=304, headers=headers)
+    return Response(content=body, media_type="application/json", headers=headers)
+
+
 @app.get("/events/{event_id}", response_model=Event)
-async def get_event(event_id: str, session: AsyncSession = Depends(get_session)) -> Event:
-    return await _event_or_404(session, event_id)
+async def get_event(event_id: str, request: Request, session: AsyncSession = Depends(get_session)) -> Response:
+    return _cacheable(request, await _event_or_404(session, event_id))
 
 
 async def _event_or_404(session: AsyncSession, event_id: str) -> Event:
@@ -330,8 +366,39 @@ async def schedule_play(event_id: str, body: ScheduleRequest, session: AsyncSess
         raise HTTPException(status_code=422, detail=f"unknown playId {body.playId!r}")
     if conflicts := _zone_conflicts(play, event):
         raise HTTPException(status_code=422, detail=f"play targets zones this event doesn't have: {conflicts}")
+    if blocked := policies.blocked_types(play, await policies.allowed_for(session, event.eventType)):
+        raise HTTPException(status_code=422, detail=f"{event.eventType} events don't allow these action types: {blocked}")
     ep = EventPlay(scheduleId=f"sched_{secrets.token_hex(6)}", eventId=event_id, playId=play.playId, startAtUtc=body.startAtUtc)
     return await repo.schedule_play(session, ep, _now())
+
+
+@app.post("/events/{event_id}/run-now", response_model=RunNowResult, status_code=201,
+          dependencies=[Depends(require_admin)])
+async def run_now(event_id: str, body: RunNowRequest, session: AsyncSession = Depends(get_session)) -> RunNowResult:
+    """Run a play now: scheduled leadSeconds ahead and pushed at once over the live channel to
+    every connected phone (message {"type": "run_now", "scheduledPlay", "leadSeconds"}), which
+    adds it straight away and shows a "starts in N seconds" notification - no waiting for the
+    phones' next (edge-cached) program refresh. Phones not connected pick it up on that refresh."""
+    event = await _event_or_404(session, event_id)
+    play = await repo.get_play(session, body.playId)
+    if not play:
+        raise HTTPException(status_code=422, detail=f"unknown playId {body.playId!r}")
+    if conflicts := _zone_conflicts(play, event):
+        raise HTTPException(status_code=422, detail=f"play targets zones this event doesn't have: {conflicts}")
+    allowed = await policies.allowed_for(session, event.eventType)
+    if blocked := policies.blocked_types(play, allowed):
+        raise HTTPException(status_code=422, detail=f"{event.eventType} events don't allow these action types: {blocked}")
+    start = (_now() + timedelta(seconds=body.leadSeconds)).replace(microsecond=0)
+    ep = await repo.schedule_play(
+        session, EventPlay(scheduleId=f"sched_{secrets.token_hex(6)}", eventId=event_id, playId=play.playId, startAtUtc=start), _now()
+    )
+    room = _rooms.get(event_id)
+    phones = room.fan_count if room else 0
+    if room:
+        sp = ScheduledPlay(scheduleId=ep.scheduleId, startAtUtc=start, play=play)
+        await room.broadcast({"type": "run_now", "leadSeconds": body.leadSeconds,
+                              "scheduledPlay": json.loads(sp.model_dump_json())})
+    return RunNowResult(scheduleId=ep.scheduleId, startAtUtc=start, phonesNotified=phones)
 
 
 @app.delete("/events/{event_id}/plays/{schedule_id}", status_code=204, dependencies=[Depends(require_admin)])
@@ -342,12 +409,35 @@ async def unschedule_play(event_id: str, schedule_id: str, session: AsyncSession
 
 
 @app.get("/events/{event_id}/program", response_model=Program)
-async def get_program(event_id: str, session: AsyncSession = Depends(get_session)) -> Program:
+async def get_program(event_id: str, request: Request, session: AsyncSession = Depends(get_session)) -> Response:
     """Every play scheduled in the event, with full actions + assets, in start
     order — what fan clients pre-fetch and run. Clients re-poll it to pick up
     plays scheduled or edited after they joined."""
-    await _event_or_404(session, event_id)
-    return Program(eventId=event_id, plays=await repo.get_program(session, event_id))
+    event = await _event_or_404(session, event_id)
+    allowed = set(await policies.allowed_for(session, event.eventType))
+    plays = [
+        sp.model_copy(update={"play": sp.play.model_copy(update={"actions": [a for a in sp.play.actions if a.type in allowed]})})
+        for sp in await repo.get_program(session, event_id)
+    ]
+    return _cacheable(request, Program(eventId=event_id, plays=plays))
+
+
+# --- Event-type action policy (app/policies.py) -------------------------------
+
+@app.get("/event-types", response_model=list[EventTypePolicy])
+async def list_event_type_policies(session: AsyncSession = Depends(get_session)) -> list[EventTypePolicy]:
+    """Which action types each kind of event allows. Public: apps can show it to fans."""
+    return await policies.all_policies(session)
+
+
+@app.put("/event-types/{event_type}", response_model=EventTypePolicy, dependencies=[Depends(require_admin)])
+async def save_event_type_policy(event_type: str, body: EventTypePolicyUpdate,
+                                 session: AsyncSession = Depends(get_session)) -> EventTypePolicy:
+    """Admin: set the allowed action types for an event type. Already-scheduled plays keep
+    running, but phones no longer receive the actions this removes."""
+    if event_type not in policies.EVENT_TYPES:
+        raise HTTPException(status_code=404, detail="unknown event type")
+    return await policies.save(session, event_type, body.allowedActionTypes)
 
 
 # --- Users -------------------------------------------------------------------
@@ -377,6 +467,8 @@ async def join_event(
             "confidence": prior.confidence if prior else "none",
             "updated_at": now,
             **({"account_id": user.account_id} if user else {}),
+            **({"allowed_action_types": list(dict.fromkeys(body.allowedActionTypes))}
+               if body.allowedActionTypes is not None else {}),
         },
         insert_only=("joined_at", "source", "confidence"),
     )
@@ -390,6 +482,7 @@ async def join_event(
         source=row.source,
         joinedAt=row.joined_at,
         lastSeenAt=row.updated_at,
+        allowedActionTypes=row.allowed_action_types,
     )
 
 
@@ -519,6 +612,7 @@ async def get_crowd(event_id: str, session: AsyncSession = Depends(get_session))
         unassigned=sum(1 for r in rows if r.zone_id is None),
         outsideVenue=sum(1 for r in rows if r.in_venue is False),
         byUserType=await repo.users_by_type(session, event_id),
+        allowByActionType=await repo.users_allowing(session, event_id, policies.ALL_ACTION_TYPES),
         zones=zones,
         points=[
             CrowdPoint(lat=r.lat, lng=r.lng, accuracyM=r.accuracy_m or 0, zoneId=r.zone_id, source=r.source)

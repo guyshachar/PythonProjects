@@ -127,3 +127,16 @@ but it is a convenience, not the sync mechanism.
 
 See [`docs/ROADMAP.md`](ROADMAP.md) for phased delivery (Web MVP → iOS →
 beacons + Android).
+
+## Scale
+
+A show never needs the network while it plays: phones download the program ahead of time and fire actions from their synced clock. Load comes from the phones keeping that program fresh. 50,000 phones refreshing every 30 seconds is about 1,700 requests per second.
+
+- **Edge cache.** `GET /events/{id}/program` returns `Cache-Control: public, max-age=5, s-maxage=10, stale-while-revalidate=30` and an `ETag`. A conditional request gets a `304` reply when nothing changed. Cloudflare serves the response from its edge because of the cache rule "CheerApp show programs (edge cache)" on the refereex.com zone. The rule matches GET requests to `api-cheerapp.refereex.com` whose path starts with `/events/` and ends with `/program`. The origin sees about one request per edge location every 10 seconds, however many phones there are. An edited or newly scheduled play reaches phones within the refresh interval plus 10 seconds, so schedule plays at least a minute ahead.
+- **Not cached:** `/time` (clock sync), event details, joins, location reports, and all admin calls.
+- **Spread:** each phone refreshes after a random 30–40 seconds, so a crowd doesn't refresh in lockstep.
+- **Still to do at stadium scale:**
+  - queue and batch the join and location writes;
+  - serve media from R2 behind Cloudflare;
+  - run more API workers;
+  - load-test with simulated phones.

@@ -36,6 +36,8 @@ class ApiClient(baseUrl: String) {
     val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
+        // Live channel keep-alive: mobile networks drop idle connections.
+        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -54,11 +56,14 @@ class ApiClient(baseUrl: String) {
     suspend fun getProgram(eventId: String): Program = get("/events/${enc(eventId)}/program")
 
     /** Register as a participant. userType null -> the event's default user type. */
-    suspend fun joinEvent(eventId: String, userId: String, userType: String?, accessToken: String? = null): EventUser =
+    suspend fun joinEvent(
+        eventId: String, userId: String, userType: String?, accessToken: String? = null,
+        allowedActionTypes: List<String>? = null,
+    ): EventUser =
         json.decodeFromString(
             call(
                 "POST", "/events/${enc(eventId)}/users",
-                json.encodeToString(JoinRequest.serializer(), JoinRequest(userId, userType)),
+                json.encodeToString(JoinRequest.serializer(), JoinRequest(userId, userType, allowedActionTypes)),
                 accessToken?.let { mapOf("Authorization" to "Bearer $it") } ?: emptyMap(),
             )
         )

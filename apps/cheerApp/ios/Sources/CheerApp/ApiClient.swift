@@ -38,8 +38,10 @@ final class ApiClient: @unchecked Sendable {
 
     /// Register as a participant. userType nil -> the event's default user type. A signed-in
     /// fan passes their access token so the participation is linked to their account.
-    func joinEvent(_ eventId: String, userId: String, userType: String?, accessToken: String? = nil) async throws -> EventUser {
-        try await send("POST", "/events/\(enc(eventId))/users", body: JoinRequest(userId: userId, userType: userType),
+    func joinEvent(_ eventId: String, userId: String, userType: String?, accessToken: String? = nil,
+                   allowedActionTypes: [String]? = nil) async throws -> EventUser {
+        try await send("POST", "/events/\(enc(eventId))/users",
+                       body: JoinRequest(userId: userId, userType: userType, allowedActionTypes: allowedActionTypes),
                        headers: accessToken.map { ["Authorization": "Bearer \($0)"] } ?? [:])
     }
 

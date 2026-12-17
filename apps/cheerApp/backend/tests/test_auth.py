@@ -30,6 +30,9 @@ from app.main import app  # noqa: E402
 
 ADMIN = "972599000001"
 FAN = "972599000002"
+# Fresh per run: the 30 s resend wait outlives a run, so fixed numbers would collide on a quick re-run.
+RESEND_A = f"9725991{uuid.uuid4().int % 100000:05d}"
+RESEND_B = f"9725992{uuid.uuid4().int % 100000:05d}"
 sent_codes: dict[str, str] = {}
 
 
@@ -49,7 +52,7 @@ def client():
 
 async def _cleanup():
     async with SessionLocal() as s:
-        await s.execute(delete(AccountORM).where(AccountORM.mobile_no.in_([ADMIN, FAN])))
+        await s.execute(delete(AccountORM).where(AccountORM.mobile_no.in_([ADMIN, FAN, RESEND_A, RESEND_B])))
         await s.commit()
 
 
@@ -147,3 +150,21 @@ def test_refresh_and_logout_revokes(client):
     assert client.post("/auth/logout", headers=auth_h).status_code == 204
     assert client.get("/auth/me", headers=auth_h).status_code == 401
     assert client.post("/auth/refresh", json={"refreshToken": t["refreshToken"]}).status_code == 401
+
+
+def test_code_still_works_after_a_refused_resend(client):
+    """The page/app may start a new login attempt for a resend the cooldown refuses; the code
+    that was actually sent must still verify from the same device."""
+    cid = str(uuid.uuid4())
+    first = {"X-Client-Identifier": cid, "X-Session-Identifier": str(uuid.uuid4())}
+    second = {"X-Client-Identifier": cid, "X-Session-Identifier": str(uuid.uuid4())}
+    mobile = RESEND_A
+    assert client.post("/auth/otp/request", json={"mobileNo": mobile}, headers=first).status_code == 200
+    assert client.post("/auth/otp/request", json={"mobileNo": mobile}, headers=second).status_code == 429
+    r = client.post("/auth/otp/verify", json={"mobileNo": mobile, "code": sent_codes[mobile], "platform": "web"}, headers=second)
+    assert r.status_code == 200, r.text
+    # another device can't use it
+    client.post("/auth/otp/request", json={"mobileNo": RESEND_B}, headers=first)
+    other = {"X-Client-Identifier": str(uuid.uuid4()), "X-Session-Identifier": str(uuid.uuid4())}
+    r = client.post("/auth/otp/verify", json={"mobileNo": RESEND_B, "code": sent_codes[RESEND_B]}, headers=other)
+    assert r.status_code == 400

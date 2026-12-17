@@ -153,6 +153,18 @@ class EventUserORM(Base):
     account_id: Mapped[str | None] = mapped_column(
         ForeignKey("accounts.account_id", ondelete="SET NULL"), nullable=True, index=True
     )
+    # Action types this fan lets their phone perform (app setting); NULL = every type.
+    allowed_action_types: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+
+
+class EventTypePolicyORM(Base):
+    """Action types allowed in each kind of event (admin-editable; app/policies.py has the
+    defaults used for event types without a row)."""
+    __tablename__ = "event_type_policies"
+
+    event_type: Mapped[str] = mapped_column(String, primary_key=True)
+    allowed_action_types: Mapped[list[str]] = mapped_column(JSONB)
+    updated_at: Mapped[datetime] = mapped_column(_UtcDateTime)
 
 
 # --- Accounts & login (app/auth.py) -------------------------------------------

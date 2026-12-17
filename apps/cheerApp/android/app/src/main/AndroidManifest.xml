@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Show reminders 3 min / 30 s before each show (reminders/ShowReminders.kt). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Torch for flash cues goes through CameraManager.setTorchMode, which needs no CAMERA
          permission. The QR scanner is Google's code-scanner UI, which also needs none. -->
@@ -55,5 +58,6 @@
                 <data android:scheme="cheerapp" android:host="join" />
             </intent-filter>
         </activity>
+        <receiver android:name=".reminders.ReminderReceiver" android:exported="false" />
     </application>
 </manifest>

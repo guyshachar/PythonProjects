@@ -4,3 +4,7 @@ local.properties
 .idea/
 *.iml
 .kotlin/
+
+# Play upload key settings (machine-specific, never committed)
+keystore.properties
+*.jks

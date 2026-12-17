@@ -55,7 +55,15 @@ export class ApiClient {
 
   /** Fallback: send a 6-digit code over WhatsApp to this mobile number. */
   async otpRequest(mobileNo) {
-    return this._raw("POST", "/auth/otp/request", { mobileNo }, this.auth.beginLogin());
+    // Keep the current attempt if this request fails (e.g. a resend inside the cooldown), so the
+    // code already sent still verifies.
+    const previous = this.auth.sessionIdentifier;
+    try {
+      return await this._raw("POST", "/auth/otp/request", { mobileNo }, this.auth.beginLogin());
+    } catch (err) {
+      if (previous) this.auth.sessionIdentifier = previous;
+      throw err;
+    }
   }
 
   async otpVerify(mobileNo, code) {
@@ -117,8 +125,20 @@ export class ApiClient {
   }
 
   /** Register this phone as a participant. userType null -> the event's default. */
-  async joinEvent(eventId, userId, userType = null) {
-    return this._post(`/events/${encodeURIComponent(eventId)}/users`, userType ? { userId, userType } : { userId });
+  async joinEvent(eventId, userId, userType = null, allowedActionTypes = null) {
+    const body = { userId };
+    if (userType) body.userType = userType;
+    if (allowedActionTypes) body.allowedActionTypes = allowedActionTypes;
+    return this._post(`/events/${encodeURIComponent(eventId)}/users`, body);
+  }
+
+  // --- Event-type effect policies ---
+  async listEventTypePolicies() {
+    return this._send("GET", "/event-types");
+  }
+
+  async saveEventTypePolicy(eventType, allowedActionTypes) {
+    return this._send("PUT", `/event-types/${encodeURIComponent(eventType)}`, { allowedActionTypes });
   }
 
   // --- Admin: clients & plays ---
@@ -152,6 +172,11 @@ export class ApiClient {
 
   async schedulePlay(eventId, playId, startAtUtc) {
     return this._post(`/events/${encodeURIComponent(eventId)}/plays`, { playId, startAtUtc });
+  }
+
+  /** Run a play now: starts in leadSeconds; connected phones are told at once. */
+  async runNow(eventId, playId, leadSeconds = 10) {
+    return this._post(`/events/${encodeURIComponent(eventId)}/run-now`, { playId, leadSeconds });
   }
 
   async unschedulePlay(eventId, scheduleId) {
