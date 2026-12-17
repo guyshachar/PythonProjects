@@ -2,6 +2,7 @@
 
 Domain (docs/ARCHITECTURE.md "Data model"):
 
+    Place 1──* Event                   (stadium / arena / concert hall + its seat map)
     Client 1──* Event *──* Play        (via EventPlay: a scheduled run of a play)
                   │         └──* Action (flash / screen_paint / photo / audio / video)
                   ├──* Zone
@@ -26,6 +27,8 @@ UserType = Literal["fans", "supporters", "public_crowd"]
 EventType = Literal["sports_game", "concert", "show", "opera"]
 ActionType = Literal["flash", "screen_paint", "photo", "audio", "video"]
 AssetType = Literal["image", "video", "audio"]
+PlaceType = Literal["stadium", "arena", "concert"]
+ZoneGranularity = Literal["stand", "section", "row", "seat"]
 
 # Action types that reference a play asset via params.assetId.
 ASSET_ACTION_TYPES = {"photo", "video", "audio"}
@@ -47,6 +50,100 @@ class Client(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     clientType: ClientType
     createdAt: datetime = Field(default_factory=_now)
+
+
+# --- Place & its internal map --------------------------------------------------
+
+_ID = r"^[A-Za-z0-9_-]{1,20}$"
+
+
+class SeatRow(BaseModel):
+    """One row of a section: its label as printed on tickets ("1", "A"), and its seats."""
+    row: str = Field(min_length=1, max_length=10)
+    seats: int = Field(ge=1, le=500)
+    firstSeat: int = Field(default=1, ge=0)
+
+
+class Section(BaseModel):
+    """A block of seats. sectionId is the code printed on tickets - what a fan types in or
+    scans - so zones generated from the map match fans' seat entries. x/y/angle place the
+    block on the map (map units, 0-1000; seat pitch 10): (x, y) is the first seat of the
+    front row, rows run away from the field/stage, rotated by angle degrees."""
+    sectionId: str = Field(pattern=_ID)
+    name: str = Field(default="", max_length=60)
+    gate: str | None = Field(default=None, max_length=20)
+    rows: list[SeatRow] = Field(min_length=1, max_length=200)
+    x: float = 0
+    y: float = 0
+    angle: float = 0
+
+
+class Stand(BaseModel):
+    """A grandstand / tier / side of the hall, grouping sections."""
+    standId: str = Field(pattern=_ID)
+    name: str = Field(min_length=1, max_length=60)
+    sections: list[Section] = Field(default_factory=list)
+
+
+class Focal(BaseModel):
+    """What the crowd faces, drawn on the map: the pitch, the court or the stage."""
+    kind: Literal["pitch", "court", "stage"]
+    x: float
+    y: float
+    w: float = Field(gt=0)
+    h: float = Field(gt=0)
+
+
+class PlaceLayout(BaseModel):
+    stands: list[Stand] = Field(default_factory=list)
+    focal: Focal | None = None
+
+
+class Place(BaseModel):
+    """A venue that hosts events, with its location and internal map (stands, sections,
+    rows, seats). Plays target zones; an event's zones are generated from this map, so a
+    play designed for a place lines up with its real seats."""
+    placeId: str = Field(default_factory=lambda: _new_id("place"))
+    name: str = Field(min_length=1, max_length=120)
+    placeType: PlaceType
+    address: str | None = Field(default=None, max_length=200)
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+    radiusM: float = Field(default=300, gt=0, le=5000)
+    beaconUuid: str | None = None
+    layout: PlaceLayout = Field(default_factory=PlaceLayout)
+    createdAt: datetime = Field(default_factory=_now)
+
+
+class PlaceSummary(BaseModel):
+    placeId: str
+    name: str
+    placeType: PlaceType
+    address: str | None
+    lat: float
+    lng: float
+    standCount: int
+    sectionCount: int
+    seatCount: int
+    eventCount: int
+
+
+class SeatPoint(BaseModel):
+    """One seat on the map, for drawing it and for designing plays across real seats."""
+    standId: str
+    sectionId: str
+    row: str
+    seat: str
+    x: float
+    y: float
+
+
+class EventPlaceUpdate(BaseModel):
+    placeId: str | None
+
+
+class ZonesFromPlaceRequest(BaseModel):
+    granularity: ZoneGranularity = "section"
 
 
 # --- Event & zones -----------------------------------------------------------
@@ -93,6 +190,9 @@ class Event(BaseModel):
     venueLat: float | None = None
     venueLng: float | None = None
     venueRadiusM: float | None = None
+    # The place hosting it: its map is where the zones come from (POST .../zones/from-place),
+    # and its location fills venueLat/venueLng/venueRadiusM/beaconUuid when those are unset.
+    placeId: str | None = None
 
 
 # --- Play & actions ----------------------------------------------------------
@@ -225,6 +325,7 @@ class EventSummary(BaseModel):
     createdAt: datetime
     defaultUserType: UserType
     zoneCount: int
+    placeId: str | None = None
     status: EventStatus
     playCount: int = 0
     actionCount: int = 0

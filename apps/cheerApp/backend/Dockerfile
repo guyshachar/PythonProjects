@@ -16,6 +16,8 @@ COPY backend/scripts ./scripts
 # Web fan page + admin screen, served at /web/ (app/main.py).
 COPY web /srv/web
 ENV CHEERAPP_WEB_DIR=/srv/web
+# Versioned module URLs: every build gets new ones, so no browser can run a stale mix of files.
+RUN v=$(date +%s) && find /srv/web -name '*.html' -o -name '*.js' | xargs sed -i "s/?v=dev/?v=$v/g"
 RUN mkdir -p assets_store
 
 EXPOSE 5100

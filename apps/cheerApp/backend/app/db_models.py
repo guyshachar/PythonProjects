@@ -4,6 +4,7 @@ Mirrors app/models.py (the Pydantic/API-facing shape); app/repository.py
 converts between the two, so the wire contract (shared/play.schema.json) can
 evolve independently of storage details.
 
+    places ─< events
     clients ─< events ─< zones
                   │  ─< event_users          (participants + their latest fused location)
                   └─< event_plays >─ plays ─< play_actions
@@ -37,6 +38,21 @@ class ClientORM(Base):
     created_at: Mapped[datetime] = mapped_column(_UtcDateTime)
 
 
+class PlaceORM(Base):
+    __tablename__ = "places"
+
+    place_id: Mapped[str] = mapped_column(String, primary_key=True)
+    name: Mapped[str]
+    place_type: Mapped[str]
+    address: Mapped[str | None] = mapped_column(String, nullable=True)
+    lat: Mapped[float] = mapped_column(Float)
+    lng: Mapped[float] = mapped_column(Float)
+    radius_m: Mapped[float] = mapped_column(Float)
+    beacon_uuid: Mapped[str | None] = mapped_column(String, nullable=True)
+    layout: Mapped[dict] = mapped_column(JSONB)  # PlaceLayout: stands > sections > rows
+    created_at: Mapped[datetime] = mapped_column(_UtcDateTime)
+
+
 class EventORM(Base):
     __tablename__ = "events"
 
@@ -52,6 +68,7 @@ class EventORM(Base):
     venue_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
     venue_lng: Mapped[float | None] = mapped_column(Float, nullable=True)
     venue_radius_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    place_id: Mapped[str | None] = mapped_column(ForeignKey("places.place_id"), nullable=True, index=True)
 
     client: Mapped[ClientORM] = relationship()
     zones: Mapped[list["ZoneORM"]] = relationship(

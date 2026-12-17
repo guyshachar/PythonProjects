@@ -12,8 +12,8 @@
  * pre-fetched and an engine started; runs no longer in the program are stopped.
  * So plays scheduled after a fan joined are picked up without a reload.
  */
-import { gate } from "./actionPermissions.js";
-import { CueEngine, colorRenderer, flashRenderer, imageRenderer, mediaRenderer, videoRenderer } from "./cueEngine.js";
+import { gate } from "./actionPermissions.js?v=dev";
+import { CueEngine, colorRenderer, flashRenderer, imageRenderer, mediaRenderer, videoRenderer } from "./cueEngine.js?v=dev";
 
 const assetKey = (playId, assetId) => `${playId}/${assetId}`;
 

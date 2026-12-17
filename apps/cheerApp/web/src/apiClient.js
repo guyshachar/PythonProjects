@@ -141,6 +141,39 @@ export class ApiClient {
     return this._send("PUT", `/event-types/${encodeURIComponent(eventType)}`, { allowedActionTypes });
   }
 
+  // --- Admin: places (venues + seat maps) ---
+  async listPlaces() {
+    return this._get("/places");
+  }
+
+  async getPlace(placeId) {
+    return this._get(`/places/${encodeURIComponent(placeId)}`);
+  }
+
+  async createPlace(place) {
+    return this._post("/places", place);
+  }
+
+  async updatePlace(placeId, place) {
+    return this._send("PUT", `/places/${encodeURIComponent(placeId)}`, place);
+  }
+
+  async deletePlace(placeId) {
+    return this._send("DELETE", `/places/${encodeURIComponent(placeId)}`);
+  }
+
+  async placeTemplate(placeType) {
+    return this._get(`/place-templates/${encodeURIComponent(placeType)}`);
+  }
+
+  async setEventPlace(eventId, placeId) {
+    return this._send("PUT", `/events/${encodeURIComponent(eventId)}/place`, { placeId });
+  }
+
+  async zonesFromPlace(eventId, granularity) {
+    return this._post(`/events/${encodeURIComponent(eventId)}/zones/from-place`, { granularity });
+  }
+
   // --- Admin: clients & plays ---
   async listClients() {
     return this._get("/clients");

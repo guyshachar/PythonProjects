@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db_models import (
+    PlaceORM,
     ClientORM,
     EventORM,
     EventPlayORM,
@@ -25,6 +26,8 @@ from app.db_models import (
     ZoneORM,
 )
 from app.models import (
+    Place,
+    PlaceLayout,
     Action,
     Asset,
     Client,
@@ -67,6 +70,89 @@ def _client_from_orm(orm: ClientORM) -> Client:
     return Client(clientId=orm.client_id, name=orm.name, clientType=orm.client_type, createdAt=orm.created_at)
 
 
+# --- Places ------------------------------------------------------------------
+
+def _place_to_orm(place: Place, orm: PlaceORM | None = None) -> PlaceORM:
+    orm = orm or PlaceORM(place_id=place.placeId, created_at=place.createdAt)
+    orm.name, orm.place_type, orm.address = place.name, place.placeType, place.address
+    orm.lat, orm.lng, orm.radius_m, orm.beacon_uuid = place.lat, place.lng, place.radiusM, place.beaconUuid
+    orm.layout = place.layout.model_dump(mode="json")
+    return orm
+
+
+def _place_from_orm(orm: PlaceORM) -> Place:
+    return Place(placeId=orm.place_id, name=orm.name, placeType=orm.place_type, address=orm.address,
+                 lat=orm.lat, lng=orm.lng, radiusM=orm.radius_m, beaconUuid=orm.beacon_uuid,
+                 layout=PlaceLayout.model_validate(orm.layout or {}), createdAt=orm.created_at)
+
+
+async def put_place(session: AsyncSession, place: Place) -> Place:
+    session.add(_place_to_orm(place))
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise AlreadyExists(place.placeId) from exc
+    return place
+
+
+async def update_place(session: AsyncSession, place: Place) -> Place | None:
+    orm = await session.get(PlaceORM, place.placeId)
+    if not orm:
+        return None
+    place.createdAt = orm.created_at
+    _place_to_orm(place, orm)
+    await session.commit()
+    return place
+
+
+async def get_place(session: AsyncSession, place_id: str) -> Place | None:
+    orm = await session.get(PlaceORM, place_id)
+    return _place_from_orm(orm) if orm else None
+
+
+async def list_places(session: AsyncSession) -> list[tuple[Place, int]]:
+    """Places with how many events each hosts."""
+    n = func.count(EventORM.event_id)
+    rows = (await session.execute(
+        select(PlaceORM, n).outerjoin(EventORM, EventORM.place_id == PlaceORM.place_id)
+        .group_by(PlaceORM.place_id).order_by(PlaceORM.name))).all()
+    return [(_place_from_orm(p), c) for p, c in rows]
+
+
+async def place_event_count(session: AsyncSession, place_id: str) -> int:
+    return (await session.execute(select(func.count()).where(EventORM.place_id == place_id))).scalar_one()
+
+
+async def delete_place(session: AsyncSession, place_id: str) -> bool:
+    orm = await session.get(PlaceORM, place_id)
+    if not orm:
+        return False
+    await session.delete(orm)
+    await session.commit()
+    return True
+
+
+async def replace_zones(session: AsyncSession, event_id: str, zones: list[Zone]) -> None:
+    """Swap an event's zones; a zone id that survives keeps its printed QR token."""
+    orm = await session.get(EventORM, event_id, options=[selectinload(EventORM.zones)])
+    old = {z.zone_id: z.qr_token for z in orm.zones}
+    orm.zones.clear()
+    await session.flush()
+    for z in zones:
+        orm.zones.append(ZoneORM(
+            event_id=event_id, zone_id=z.zoneId, label=z.label, qr_token=old.get(z.zoneId) or z.qrToken,
+            beacon_majors=list(z.beaconMajors), geofence=[list(p) for p in z.geofence] if z.geofence else None,
+            seat_ranges=[r.model_dump(exclude_none=True) for r in z.seats]))
+    await session.commit()
+
+
+async def set_event_place(session: AsyncSession, event_id: str, place_id: str | None) -> None:
+    orm = await session.get(EventORM, event_id)
+    orm.place_id = place_id
+    await session.commit()
+
+
 # --- Events ------------------------------------------------------------------
 
 async def put_event(session: AsyncSession, event: Event) -> Event:
@@ -83,6 +169,7 @@ async def put_event(session: AsyncSession, event: Event) -> Event:
         venue_lat=event.venueLat,
         venue_lng=event.venueLng,
         venue_radius_m=event.venueRadiusM,
+        place_id=event.placeId,
         zones=[
             ZoneORM(
                 event_id=event.eventId,
@@ -140,6 +227,7 @@ def _event_from_orm(orm: EventORM) -> Event:
         venueLat=orm.venue_lat,
         venueLng=orm.venue_lng,
         venueRadiusM=orm.venue_radius_m,
+        placeId=orm.place_id,
         zones=[
             Zone(
                 zoneId=z.zone_id,

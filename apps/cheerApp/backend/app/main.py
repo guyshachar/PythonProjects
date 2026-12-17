@@ -24,7 +24,7 @@ from jsonschema import Draft202012Validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import auth, demo_loop, policies
+from app import auth, demo_loop, places, policies
 from app import location as loc
 from app.auth import CurrentUser, optional_user, require_admin
 from app import repository as repo
@@ -48,8 +48,13 @@ from app.models import (
     JoinRequest,
     LocationReport,
     LocationResult,
+    Place,
+    PlaceSummary,
     Play,
     PlaySummary,
+    EventPlaceUpdate,
+    SeatPoint,
+    ZonesFromPlaceRequest,
     Program,
     ScheduledPlay,
     ScheduleRequest,
@@ -102,8 +107,21 @@ app.mount("/assets", StaticFiles(directory=_ASSETS_DIR), name="assets")
 # to /srv/web: https://api-cheerapp.refereex.com/web/ and /web/admin.html. Same origin as the
 # API, so the pages call it directly.
 _WEB_DIR = Path(os.environ.get("CHEERAPP_WEB_DIR", Path(__file__).resolve().parents[2] / "web"))
+
+
+class _RevalidatedStaticFiles(StaticFiles):
+    """Web pages must update the moment we deploy: without this, Cloudflare and browsers keep
+    a stale admin.js for hours (their default 4 h TTL). no-cache = always revalidate; the
+    ETag keeps that a cheap 304."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 if _WEB_DIR.is_dir():
-    app.mount("/web", StaticFiles(directory=_WEB_DIR, html=True), name="web")
+    app.mount("/web", _RevalidatedStaticFiles(directory=_WEB_DIR, html=True), name="web")
 
 
 def _now() -> datetime:
@@ -248,10 +266,123 @@ async def delete_play(play_id: str, session: AsyncSession = Depends(get_session)
 
 # --- Events ------------------------------------------------------------------
 
+# --- Places --------------------------------------------------------------------
+
+def _place_summary(place: Place, event_count: int) -> PlaceSummary:
+    stands, sections, seats = places.counts(place.layout)
+    return PlaceSummary(placeId=place.placeId, name=place.name, placeType=place.placeType, address=place.address,
+                        lat=place.lat, lng=place.lng, standCount=stands, sectionCount=sections, seatCount=seats,
+                        eventCount=event_count)
+
+
+def _check_layout(place: Place) -> None:
+    try:
+        places.validate(place.layout)
+    except places.LayoutError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+async def _place_or_404(session: AsyncSession, place_id: str) -> Place:
+    place = await repo.get_place(session, place_id)
+    if not place:
+        raise HTTPException(status_code=404, detail="place not found")
+    return place
+
+
+@app.post("/places", response_model=Place, status_code=201, dependencies=[Depends(require_admin)])
+async def create_place(place: Place, session: AsyncSession = Depends(get_session)) -> Place:
+    _check_layout(place)
+    try:
+        return await repo.put_place(session, place)
+    except repo.AlreadyExists:
+        raise HTTPException(status_code=409, detail=f"place {place.placeId!r} already exists")
+
+
+@app.get("/places", response_model=list[PlaceSummary], dependencies=[Depends(require_admin)])
+async def list_places(session: AsyncSession = Depends(get_session)) -> list[PlaceSummary]:
+    return [_place_summary(p, n) for p, n in await repo.list_places(session)]
+
+
+@app.get("/place-templates/{place_type}", dependencies=[Depends(require_admin)])
+async def place_template(place_type: str) -> dict:
+    """A typical starting map for a stadium, arena or concert hall."""
+    if place_type not in ("stadium", "arena", "concert"):
+        raise HTTPException(status_code=404, detail="unknown place type")
+    return places.template(place_type).model_dump(mode="json")
+
+
+@app.get("/places/{place_id}", response_model=Place)
+async def get_place(place_id: str, session: AsyncSession = Depends(get_session)) -> Place:
+    """Public: the apps draw the map (and let fans pick their section) from it."""
+    return await _place_or_404(session, place_id)
+
+
+@app.get("/places/{place_id}/seats", response_model=list[SeatPoint])
+async def place_seats(place_id: str, session: AsyncSession = Depends(get_session)) -> list[SeatPoint]:
+    """Every seat's position on the map - what plays are designed against."""
+    return places.seat_points((await _place_or_404(session, place_id)).layout)
+
+
+@app.put("/places/{place_id}", response_model=Place, dependencies=[Depends(require_admin)])
+async def update_place(place_id: str, place: Place, session: AsyncSession = Depends(get_session)) -> Place:
+    place.placeId = place_id
+    _check_layout(place)
+    updated = await repo.update_place(session, place)
+    if not updated:
+        raise HTTPException(status_code=404, detail="place not found")
+    return updated
+
+
+@app.delete("/places/{place_id}", status_code=204, dependencies=[Depends(require_admin)])
+async def delete_place(place_id: str, session: AsyncSession = Depends(get_session)) -> Response:
+    if n := await repo.place_event_count(session, place_id):
+        raise HTTPException(status_code=409, detail=f"place hosts {n} event(s); move them first")
+    if not await repo.delete_place(session, place_id):
+        raise HTTPException(status_code=404, detail="place not found")
+    return Response(status_code=204)
+
+
+@app.put("/events/{event_id}/place", response_model=Event, dependencies=[Depends(require_admin)])
+async def set_event_place(event_id: str, body: EventPlaceUpdate, session: AsyncSession = Depends(get_session)) -> Event:
+    """Host an existing event at a place (or detach it). Zones stay until regenerated."""
+    await _event_or_404(session, event_id)
+    if body.placeId:
+        await _place_or_404(session, body.placeId)
+    await repo.set_event_place(session, event_id, body.placeId)
+    return await _event_or_404(session, event_id)
+
+
+@app.post("/events/{event_id}/zones/from-place", response_model=Event, dependencies=[Depends(require_admin)])
+async def zones_from_place(event_id: str, body: ZonesFromPlaceRequest, session: AsyncSession = Depends(get_session)) -> Event:
+    """Replace the event's zones with ones generated from its place's map: one per stand,
+    section, row or seat. Zone ids that survive keep their QR tokens."""
+    event = await _event_or_404(session, event_id)
+    if not event.placeId:
+        raise HTTPException(status_code=422, detail="event has no place")
+    place = await _place_or_404(session, event.placeId)
+    try:
+        zones = places.zones_from_layout(place, body.granularity)
+    except places.LayoutError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    for z in zones:
+        z.qrToken = secrets.token_urlsafe(12)
+    await repo.replace_zones(session, event_id, zones)
+    return await _event_or_404(session, event_id)
+
+
 @app.post("/events", response_model=Event, status_code=201, dependencies=[Depends(require_admin)])
 async def create_event(event: Event, session: AsyncSession = Depends(get_session)) -> Event:
     if not await repo.get_client(session, event.clientId):
         raise HTTPException(status_code=422, detail=f"unknown clientId {event.clientId!r}")
+    if event.placeId:
+        place = await repo.get_place(session, event.placeId)
+        if not place:
+            raise HTTPException(status_code=422, detail=f"unknown placeId {event.placeId!r}")
+        # The place's location is the event's, unless the event says otherwise.
+        event.venueLat = place.lat if event.venueLat is None else event.venueLat
+        event.venueLng = place.lng if event.venueLng is None else event.venueLng
+        event.venueRadiusM = place.radiusM if event.venueRadiusM is None else event.venueRadiusM
+        event.beaconUuid = event.beaconUuid or place.beaconUuid
     # Zones without a QR token get an unguessable one minted here, so every zone
     # has something printable on its signage. A caller-supplied token is kept.
     for zone in event.zones:
@@ -336,6 +467,7 @@ async def list_events(session: AsyncSession = Depends(get_session)) -> list[Even
                 createdAt=event.createdAt,
                 defaultUserType=event.defaultUserType,
                 zoneCount=len(event.zones),
+                placeId=event.placeId,
                 status=status,
                 playCount=len(program),
                 actionCount=sum(len(sp.play.actions) for sp in program),

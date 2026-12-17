@@ -114,3 +114,10 @@ def test_run_now_respects_event_type_policy(admin):
     ev, mixed, _ = _setup(admin, "opera")
     r = admin.post(f"/events/{ev}/run-now", json={"playId": mixed})
     assert r.status_code == 422 and "flash" in r.text
+
+
+def test_web_pages_always_revalidate():
+    with TestClient(app) as c:
+        r = c.get("/web/src/admin.js")
+    assert r.status_code == 200
+    assert r.headers["cache-control"] == "no-cache"

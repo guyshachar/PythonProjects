@@ -1,11 +1,11 @@
-import { ACTION_TYPES, allowedActionTypes, setActionAllowed } from "./actionPermissions.js";
-import { ApiClient } from "./apiClient.js";
-import { TimeSync } from "./timeSync.js";
-import { ProgramRunner } from "./programRunner.js";
-import { WakeLockKeeper } from "./wakeLock.js";
-import { AssetStore } from "./assetStore.js";
-import { LocationReporter, userIdFor } from "./locationReporter.js";
-import { SUPPORTED_LANGS, applyLangToDocument, detectLang, saveLang, t } from "./i18n.js";
+import { ACTION_TYPES, allowedActionTypes, setActionAllowed } from "./actionPermissions.js?v=dev";
+import { ApiClient } from "./apiClient.js?v=dev";
+import { TimeSync } from "./timeSync.js?v=dev";
+import { ProgramRunner } from "./programRunner.js?v=dev";
+import { WakeLockKeeper } from "./wakeLock.js?v=dev";
+import { AssetStore } from "./assetStore.js?v=dev";
+import { LocationReporter, userIdFor } from "./locationReporter.js?v=dev";
+import { SUPPORTED_LANGS, applyLangToDocument, detectLang, saveLang, t } from "./i18n.js?v=dev";
 
 // Real join flow: open this page as
 //   index.html?event=<eventId>[&qr=<qrToken>][&userType=fans|supporters|public_crowd]

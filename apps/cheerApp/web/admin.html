@@ -102,7 +102,7 @@
     .modal h2 { margin: 0 0 16px; font-size: 18px; }
     label.field { display: block; margin-bottom: 12px; }
     label.field span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
-    input[type=text], input[type=datetime-local] {
+    input[type=text], input[type=datetime-local], input[type=number] {
       width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg);
     }
     input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
@@ -129,7 +129,18 @@
     .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
     .chip { display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); font-size: 11px; color: var(--muted); margin: 1px 2px; }
     .modal.wide { width: min(760px, calc(100% - 32px)); }
-    .sched { display: grid; grid-template-columns: 1fr 190px auto; gap: 8px; margin-top: 8px; }
+    .sched { display: grid; grid-template-columns: 1fr 190px auto auto; gap: 8px; margin-top: 8px; }
+    .placeEditor { display: grid; grid-template-columns: 1fr; gap: 12px; }
+    #placeMap { width: 100%; max-width: 440px; justify-self: center; aspect-ratio: 1; background: #0e1114; border: 1px solid var(--line, #2a2f36); border-radius: 10px; }
+    #standRows { overflow-x: auto; }
+    .stand { border: 1px solid var(--line, #2a2f36); border-radius: 10px; padding: 8px; margin-bottom: 8px; }
+    .stand > .head, .secRow { display: grid; gap: 6px; align-items: center; }
+    .stand > .head { grid-template-columns: 90px 1fr auto auto; margin-bottom: 6px; }
+    .secRow { grid-template-columns: 70px minmax(110px, 1fr) 56px 64px 72px 52px 70px 70px 64px 32px; margin-top: 4px; min-width: 700px; }
+    .secRow input, .stand input { min-width: 0; padding: 6px; }
+    .secHead { font-size: 11px; color: var(--muted); }
+    .zoneGen { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0 10px; }
+    .btn.runnow { background: #F28C1E; border-color: #F28C1E; color: #111; font-weight: 700; }
     .modal { z-index: 7; }
     @media (max-width: 760px) {
       .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -164,6 +175,7 @@
     <nav class="tabs" role="tablist">
       <button type="button" role="tab" data-view="events" aria-selected="true" data-i18n="adminTabEvents">Events</button>
       <button type="button" role="tab" data-view="plays" aria-selected="false" data-i18n="adminTabPlays">Plays</button>
+      <button type="button" role="tab" data-view="places" aria-selected="false" data-i18n="adminTabPlaces">Places</button>
       <button type="button" role="tab" data-view="clients" aria-selected="false" data-i18n="adminTabClients">Clients</button>
       <button type="button" role="tab" data-view="policies" aria-selected="false" data-i18n="adminTabPolicies">Effects</button>
       <button type="button" role="tab" data-view="admins" aria-selected="false" data-i18n="adminTabAdmins">Admins</button>
@@ -265,6 +277,26 @@
       </table>
     </section>
 
+    <section class="view" id="view-places" hidden>
+      <div class="sectionHead">
+        <h2 data-i18n="adminPlacesTitle">Places</h2>
+        <button class="btn primary" id="newPlaceBtn" data-i18n="adminNewPlace">New place</button>
+      </div>
+      <p class="sub" data-i18n="adminPlacesHint">Stadiums, arenas and concert halls, with their location and seat map. An event at a place gets its zones from the map, so plays line up with the real stands and seats.</p>
+      <table>
+        <thead>
+          <tr>
+            <th data-i18n="adminColPlace">Place</th>
+            <th data-i18n="adminColType">Type</th>
+            <th class="hide-sm" data-i18n="adminColLocation">Location</th>
+            <th data-i18n="adminColSeats">Seats</th>
+            <th data-i18n="adminColEvents">Events</th>
+          </tr>
+        </thead>
+        <tbody id="placeRows"></tbody>
+      </table>
+    </section>
+
     <section class="view" id="view-clients" hidden>
       <div class="sectionHead">
         <h2 data-i18n="adminClientsTitle">Clients</h2>
@@ -296,6 +328,7 @@
       <label class="field"><span data-i18n="adminFieldEventType">Event type</span><select name="eventType" required></select></label>
       <label class="field"><span data-i18n="adminFieldDefaultUserType">Default user type</span><select name="defaultUserType" required></select></label>
     </div>
+    <label class="field"><span data-i18n="adminFieldPlace">Place</span><select name="placeId"></select></label>
     <label class="field"><span data-i18n="adminFieldVenue">Venue</span><input type="text" name="venue" required maxlength="120" /></label>
     <label class="field"><span data-i18n="adminFieldStart">Start time (your local time)</span><input type="datetime-local" name="start" required /></label>
     <details class="loc">
@@ -315,6 +348,44 @@
     <div class="actions">
       <button type="button" class="btn" data-close data-i18n="adminCancel">Cancel</button>
       <button type="submit" class="btn primary" data-i18n="adminCreate">Create event</button>
+    </div>
+  </form>
+
+  <!-- New / edit place -->
+  <form class="modal wide" id="placeModal" autocomplete="off">
+    <h2 id="placeModalTitle" data-i18n="adminNewPlace">New place</h2>
+    <div class="grid2" style="grid-template-columns:2fr 1fr">
+      <label class="field"><span data-i18n="adminFieldPlaceName">Name</span><input type="text" name="name" required maxlength="120" /></label>
+      <label class="field"><span data-i18n="adminFieldPlaceType">Place type</span><select name="placeType" required></select></label>
+    </div>
+    <label class="field"><span data-i18n="adminFieldAddress">Address</span><input type="text" name="address" maxlength="200" /></label>
+    <div class="grid2" style="grid-template-columns:2fr 1fr 2fr">
+      <label class="field"><span data-i18n="adminFieldVenueCenter">Venue center (lat, lng)</span><input type="text" name="center" required placeholder="32.0725, 34.7746" /></label>
+      <label class="field"><span data-i18n="adminFieldVenueRadius">Radius (m)</span><input type="text" name="radius" inputmode="numeric" placeholder="300" /></label>
+      <label class="field"><span data-i18n="adminFieldBeaconUuid">Beacon UUID (all beacons at this venue)</span><input type="text" name="beaconUuid" /></label>
+    </div>
+    <div class="sectionHead" style="margin-top:6px">
+      <h3 data-i18n="adminPlaceMap">Seat map</h3>
+      <span>
+        <button type="button" class="btn small" id="placeTemplateBtn" data-i18n="adminPlaceTemplate">Start from template</button>
+        <button type="button" class="btn small" id="addStandBtn" data-i18n="adminAddStand">+ Stand</button>
+      </span>
+    </div>
+    <div class="placeEditor">
+      <svg id="placeMap" viewBox="0 0 1000 1000" role="img"></svg>
+      <div id="standRows"></div>
+    </div>
+    <p class="sub" id="placeCounts"></p>
+    <details class="loc">
+      <summary data-i18n="adminPlaceJson">Edit the map as JSON</summary>
+      <textarea class="json" id="placeJson" spellcheck="false"></textarea>
+      <button type="button" class="btn small" id="placeJsonApply" data-i18n="adminApply">Apply</button>
+    </details>
+    <div class="formError" id="placeError"></div>
+    <div class="actions">
+      <button type="button" class="btn" id="deletePlaceBtn" style="margin-inline-end:auto" data-i18n="adminDelete">Delete</button>
+      <button type="button" class="btn" data-close data-i18n="adminCancel">Cancel</button>
+      <button type="submit" class="btn primary" data-i18n="adminSave">Save</button>
     </div>
   </form>
 
@@ -348,6 +419,6 @@
     </div>
   </form>
 
-  <script type="module" src="./src/admin.js"></script>
+  <script type="module" src="./src/admin.js?v=dev"></script>
 </body>
 </html>

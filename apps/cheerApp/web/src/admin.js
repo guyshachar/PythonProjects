@@ -12,9 +12,9 @@
  * No auth yet (docs/ROADMAP.md Phase 1): anyone who can reach the API can
  * reach this page. Don't expose it publicly until auth lands.
  */
-import { ApiClient } from "./apiClient.js";
-import { AuthSession } from "./authSession.js";
-import { SUPPORTED_LANGS, applyLangToDocument, detectLang, saveLang, t } from "./i18n.js";
+import { ApiClient } from "./apiClient.js?v=dev";
+import { AuthSession } from "./authSession.js?v=dev";
+import { SUPPORTED_LANGS, applyLangToDocument, detectLang, saveLang, t } from "./i18n.js?v=dev";
 
 // Served by the API itself (/web/ in production) -> same origin; the local dev server (:8080) -> :5100.
 const API_BASE = window.CHEERAPP_API_BASE || (location.pathname.startsWith("/web/") ? location.origin : "http://localhost:5100");
@@ -23,6 +23,8 @@ const POLL_MS = 5000;
 const CLIENT_TYPES = ["team", "club", "theater", "stadium"];
 const EVENT_TYPES = ["sports_game", "concert", "show", "opera"];
 const USER_TYPES = ["fans", "supporters", "public_crowd"];
+const PLACE_TYPES = ["stadium", "arena", "concert"];
+const ZONE_GRANULARITIES = ["section", "row", "seat", "stand"];
 
 const auth = new AuthSession();
 const api = new ApiClient(API_BASE, auth);
@@ -47,6 +49,7 @@ let view = "events";
 let events = [];
 let plays = [];
 let clients = [];
+let placeList = [];
 let filter = "all";
 let lastUpdatedAt = null;
 let openEventId = null;
@@ -95,7 +98,7 @@ for (const tab of document.querySelectorAll("nav.tabs button")) {
   tab.addEventListener("click", () => {
     view = tab.dataset.view;
     for (const b of document.querySelectorAll("nav.tabs button")) b.setAttribute("aria-selected", String(b === tab));
-    for (const v of ["events", "plays", "clients", "admins"]) $(`view-${v}`).hidden = v !== view;
+    for (const v of ["events", "plays", "places", "clients", "policies", "admins"]) $(`view-${v}`).hidden = v !== view;
     render();
   });
 }
@@ -103,7 +106,9 @@ for (const tab of document.querySelectorAll("nav.tabs button")) {
 async function refresh() {
   if (!auth.signedIn) return;
   try {
-    [events, plays, clients] = await Promise.all([api.listEvents(), api.listPlays(), api.listClients()]);
+    [events, plays, clients, placeList] = await Promise.all([
+      api.listEvents(), api.listPlays(), api.listClients(), api.listPlaces().catch(() => placeList),
+    ]);
     if (openEventId) {
       [openCrowd, openProgram] = await Promise.all([
         api.getCrowd(openEventId).catch(() => openCrowd),
@@ -122,6 +127,7 @@ async function refresh() {
 function render() {
   if (view === "events") renderEvents();
   if (view === "plays") renderPlays();
+  if (view === "places") renderPlaces();
   if (view === "clients") renderClients();
   if (view === "admins") loadAdmins();
   if (view === "policies") loadPolicies();
@@ -336,7 +342,7 @@ function programNodes(summary) {
     "button",
     {
       type: "button",
-      class: "btn small",
+      class: "btn small runnow",
       onclick: async () => {
         msg.textContent = "";
         try {
@@ -377,8 +383,9 @@ function renderDrawer() {
     ? [el("p", { class: "sub" }, L("loading"))]
     : [
         el("label", { class: "field" }, el("span", {}, L("adminLinkUserType")), userTypeSelect),
-        ...zones.map((z) => zoneCard(z.label, `${z.zoneId} · ${L("adminZoneCheckins", summary.checkinsByZone[z.zoneId] ?? 0)}`, joinUrl(summary.eventId, z.qrToken))),
+        ...zones.slice(0, MAX_ZONE_CARDS).map((z) => zoneCard(z.label, `${z.zoneId} · ${L("adminZoneCheckins", summary.checkinsByZone[z.zoneId] ?? 0)}`, joinUrl(summary.eventId, z.qrToken))),
         zones.length === 0 ? el("p", { class: "sub" }, L("adminNoZones")) : null,
+        zones.length > MAX_ZONE_CARDS ? el("p", { class: "sub" }, L("adminMoreZones", zones.length - MAX_ZONE_CARDS)) : null,
         zoneCard(L("adminAllZonesLink"), null, joinUrl(summary.eventId, null)),
       ].filter(Boolean);
 
@@ -393,6 +400,7 @@ function renderDrawer() {
       [L("adminEventId"), el("code", {}, summary.eventId)],
       [L("adminColClient"), `${summary.clientName} (${enumLabel("clientType", clients.find((c) => c.clientId === summary.clientId)?.clientType ?? "stadium")})`],
       [L("adminVenue"), summary.venue],
+      [L("adminFieldPlace"), placeList.find((p) => p.placeId === summary.placeId)?.name ?? "—"],
       [L("adminEventStart"), fmt(summary.startTimeUtc)],
       [L("adminFieldDefaultUserType"), enumLabel("userType", summary.defaultUserType)],
     ]),
@@ -407,6 +415,7 @@ function renderDrawer() {
     el("h3", {}, L("adminSectionCrowd")),
     ...crowdNodes(),
     el("h3", {}, L("adminSectionZones")),
+    placeZoneControls(summary),
     ...zoneNodes,
     el("p", { class: "sub", style: "margin-top:18px" }, L("adminCountersNote"))
   );
@@ -654,6 +663,261 @@ $("clientModal").addEventListener("submit", async (ev) => {
   }
 });
 
+// --- Places view ------------------------------------------------------------------
+// A place = location + seat map (stands > sections > rows). The editor keeps the layout in
+// memory, draws it live (same geometry as the server's app/places.py seat_points), and saves
+// it whole.
+
+const SEAT_PITCH = 10;
+const MAX_ZONE_CARDS = 60; // one zone per seat can be thousands of QR cards
+let editingPlaceId = null;
+let placeLayout = { stands: [], focal: null };
+
+function renderPlaces() {
+  const tbody = $("placeRows");
+  tbody.replaceChildren();
+  if (placeList.length === 0) tbody.append(el("tr", {}, el("td", { colspan: "5", class: "empty" }, L("adminNoPlaces"))));
+  for (const p of placeList) {
+    tbody.append(el("tr", { class: "clickable", onclick: () => openPlaceModal(p.placeId) },
+      el("td", {}, el("strong", {}, p.name), p.address ? el("div", { class: "sub" }, p.address) : null),
+      el("td", {}, enumLabel("placeType", p.placeType)),
+      el("td", { class: "hide-sm" }, `${p.lat.toFixed(4)}, ${p.lng.toFixed(4)}`),
+      el("td", { class: "num" }, L("adminPlaceSeatsSummary", p.seatCount, p.sectionCount, p.standCount)),
+      el("td", { class: "num" }, p.eventCount)));
+  }
+}
+
+function seatPoints(layout) {
+  const out = [];
+  for (const stand of layout.stands) {
+    for (const sec of stand.sections) {
+      const a = (sec.angle || 0) * Math.PI / 180, ca = Math.cos(a), sa = Math.sin(a);
+      const widest = Math.max(...sec.rows.map((r) => r.seats));
+      sec.rows.forEach((row, ri) => {
+        const pad = (widest - row.seats) / 2;
+        for (let i = 0; i < row.seats; i++) {
+          const dx = (pad + i) * SEAT_PITCH, dy = ri * SEAT_PITCH;
+          out.push({ stand: stand.standId, x: (sec.x || 0) + dx * ca - dy * sa, y: (sec.y || 0) + dx * sa + dy * ca });
+        }
+      });
+    }
+  }
+  return out;
+}
+
+const STAND_COLORS = ["#E8412B", "#F28C1E", "#F6C21C", "#6CC24A", "#3BA5E8", "#A56CE8"];
+const SVG = "http://www.w3.org/2000/svg";
+const svgEl = (tag, attrs) => {
+  const n = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  return n;
+};
+
+function drawPlaceMap() {
+  const svg = $("placeMap");
+  svg.replaceChildren();
+  const f = placeLayout.focal;
+  if (f) {
+    svg.append(svgEl("rect", { x: f.x, y: f.y, width: f.w, height: f.h, rx: 12, fill: f.kind === "pitch" ? "#1f6b3a" : f.kind === "court" ? "#8a5a2b" : "#3a3f48" }));
+    const label = svgEl("text", { x: f.x + f.w / 2, y: f.y + f.h / 2 + 12, "text-anchor": "middle", fill: "#fff", "font-size": 36, opacity: 0.7 });
+    label.textContent = L(`focal_${f.kind}`);
+    svg.append(label);
+  }
+  const colorOf = Object.fromEntries(placeLayout.stands.map((s, i) => [s.standId, STAND_COLORS[i % STAND_COLORS.length]]));
+  const pts = seatPoints(placeLayout);
+  const r = pts.length > 4000 ? 2.5 : 3.5;
+  for (const p of pts) svg.append(svgEl("circle", { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r, fill: colorOf[p.stand] }));
+  for (const stand of placeLayout.stands) {
+    for (const sec of stand.sections) {
+      const t = svgEl("text", { x: sec.x, y: (sec.y || 0) - 6, fill: "#fff", "font-size": 18 });
+      t.textContent = sec.sectionId;
+      svg.append(t);
+    }
+  }
+  const sections = placeLayout.stands.flatMap((s) => s.sections);
+  $("placeCounts").textContent = L("adminPlaceSeatsSummary", pts.length, sections.length, placeLayout.stands.length);
+  $("placeJson").value = JSON.stringify(placeLayout, null, 2);
+}
+
+const rowLabels = (n, letters) => Array.from({ length: n }, (_, i) => (letters ? String.fromCharCode(65 + (i % 26)) + (i >= 26 ? Math.floor(i / 26) : "") : String(i + 1)));
+
+function numInput(value, onchange, attrs = {}) {
+  const input = el("input", { type: "number", step: "any", ...attrs });
+  input.value = value;
+  input.addEventListener("input", () => { onchange(Number(input.value)); drawPlaceMap(); });
+  return input;
+}
+function textInput(value, onchange, attrs = {}) {
+  const input = el("input", { type: "text", ...attrs });
+  input.value = value ?? "";
+  input.addEventListener("input", () => { onchange(input.value.trim()); drawPlaceMap(); });
+  return input;
+}
+
+function renderStandRows() {
+  const box = $("standRows");
+  box.replaceChildren();
+  placeLayout.stands.forEach((stand, si) => {
+    const sections = el("div", {});
+    if (stand.sections.length) {
+      sections.append(el("div", { class: "secRow secHead" },
+        ...["adminSecId", "adminSecName", "adminSecGate", "adminSecRows", "adminSecSeats", "adminSecLetters", "X", "Y", "adminSecAngle"].map((k) => el("span", {}, k.length > 2 ? L(k) : k)), el("span", {})));
+    }
+    stand.sections.forEach((sec, ci) => {
+      const uniform = sec.rows.every((r) => r.seats === sec.rows[0].seats);
+      const letters = /^[A-Z]/.test(sec.rows[0]?.row ?? "1");
+      const reshape = (n, seats, useLetters) => {
+        sec.rows = rowLabels(Math.max(1, Math.min(200, n || 1)), useLetters).map((row) => ({ row, seats: Math.max(1, Math.min(500, seats || 1)) }));
+      };
+      const lettersBox = el("input", { type: "checkbox", title: L("adminSecLetters") });
+      lettersBox.checked = letters;
+      lettersBox.addEventListener("change", () => { reshape(sec.rows.length, sec.rows[0].seats, lettersBox.checked); drawPlaceMap(); });
+      sections.append(el("div", { class: "secRow" },
+        textInput(sec.sectionId, (v) => (sec.sectionId = v), { maxlength: "20", required: "" }),
+        textInput(sec.name, (v) => (sec.name = v), { maxlength: "60" }),
+        textInput(sec.gate, (v) => (sec.gate = v || null), { maxlength: "20" }),
+        numInput(sec.rows.length, (v) => reshape(v, sec.rows[0].seats, letters), { min: "1", max: "200" }),
+        numInput(uniform ? sec.rows[0].seats : "", (v) => reshape(sec.rows.length, v, letters), { min: "1", max: "500", placeholder: uniform ? "" : L("adminSecMixed") }),
+        lettersBox,
+        numInput(sec.x ?? 0, (v) => (sec.x = v)),
+        numInput(sec.y ?? 0, (v) => (sec.y = v)),
+        numInput(sec.angle ?? 0, (v) => (sec.angle = v)),
+        el("button", { type: "button", class: "btn small", onclick: () => { stand.sections.splice(ci, 1); renderStandRows(); } }, "×")));
+    });
+    box.append(el("div", { class: "stand" },
+      el("div", { class: "head" },
+        textInput(stand.standId, (v) => (stand.standId = v), { maxlength: "20", required: "" }),
+        textInput(stand.name, (v) => (stand.name = v), { maxlength: "60", required: "" }),
+        el("button", { type: "button", class: "btn small", onclick: () => {
+          const n = placeLayout.stands.flatMap((s) => s.sections).length + 1;
+          stand.sections.push({ sectionId: `S${n}`, name: "", gate: null, rows: rowLabels(10, false).map((row) => ({ row, seats: 20 })), x: 400, y: 400, angle: 0 });
+          renderStandRows();
+        } }, L("adminAddSection")),
+        el("button", { type: "button", class: "btn small", onclick: () => { placeLayout.stands.splice(si, 1); renderStandRows(); } }, L("adminRemove"))),
+      sections));
+  });
+  if (!placeLayout.stands.length) box.append(el("p", { class: "sub" }, L("adminPlaceEmptyMap")));
+  drawPlaceMap();
+}
+
+async function openPlaceModal(placeId = null) {
+  const form = $("placeModal");
+  form.reset();
+  $("placeError").textContent = "";
+  editingPlaceId = placeId;
+  fillSelect(form.elements.placeType, PLACE_TYPES, "placeType", "stadium");
+  $("placeModalTitle").textContent = L(placeId ? "adminEditPlace" : "adminNewPlace");
+  $("deletePlaceBtn").hidden = !placeId;
+  placeLayout = { stands: [], focal: null };
+  if (placeId) {
+    try {
+      const p = await api.getPlace(placeId);
+      form.elements.name.value = p.name;
+      form.elements.placeType.value = p.placeType;
+      form.elements.address.value = p.address ?? "";
+      form.elements.center.value = `${p.lat}, ${p.lng}`;
+      form.elements.radius.value = p.radiusM;
+      form.elements.beaconUuid.value = p.beaconUuid ?? "";
+      placeLayout = p.layout;
+    } catch (err) {
+      return showError(L("errorPrefix", err.message));
+    }
+  }
+  renderStandRows();
+  openModal(form);
+  form.elements.name.focus();
+}
+
+$("newPlaceBtn").addEventListener("click", () => openPlaceModal());
+$("addStandBtn").addEventListener("click", () => {
+  const n = placeLayout.stands.length + 1;
+  placeLayout.stands.push({ standId: `stand${n}`, name: `${L("adminStand")} ${n}`, sections: [] });
+  renderStandRows();
+});
+$("placeTemplateBtn").addEventListener("click", async () => {
+  if (placeLayout.stands.length && !window.confirm(L("adminPlaceTemplateReplace"))) return;
+  try {
+    placeLayout = await api.placeTemplate($("placeModal").elements.placeType.value);
+    renderStandRows();
+  } catch (err) {
+    $("placeError").textContent = L("errorPrefix", err.message);
+  }
+});
+$("placeJsonApply").addEventListener("click", () => {
+  try {
+    const parsed = JSON.parse($("placeJson").value);
+    if (!Array.isArray(parsed.stands)) throw new Error("stands");
+    placeLayout = parsed;
+    $("placeError").textContent = "";
+    renderStandRows();
+  } catch (err) {
+    $("placeError").textContent = L("adminBadJson", err.message);
+  }
+});
+$("deletePlaceBtn").addEventListener("click", async () => {
+  if (!editingPlaceId || !window.confirm(L("adminDeletePlaceConfirm"))) return;
+  try {
+    await api.deletePlace(editingPlaceId);
+    closeModal($("placeModal"));
+    await refresh();
+  } catch (err) {
+    $("placeError").textContent = L("errorPrefix", err.message);
+  }
+});
+$("placeModal").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  let body;
+  try {
+    const [[lat, lng]] = parseCoords(f.elements.center.value);
+    body = {
+      name: f.elements.name.value.trim(),
+      placeType: f.elements.placeType.value,
+      address: f.elements.address.value.trim() || null,
+      lat, lng,
+      radiusM: Number(f.elements.radius.value) || 300,
+      beaconUuid: f.elements.beaconUuid.value.trim() || null,
+      layout: placeLayout,
+    };
+  } catch (err) {
+    $("placeError").textContent = err.message;
+    return;
+  }
+  try {
+    if (editingPlaceId) await api.updatePlace(editingPlaceId, body);
+    else await api.createPlace(body);
+    closeModal(f);
+    await refresh();
+  } catch (err) {
+    $("placeError").textContent = L("errorPrefix", err.message);
+  }
+});
+
+/** Drawer: host the event at a place, and (re)generate its zones from the place's map. */
+function placeZoneControls(summary) {
+  const msg = el("span", { class: "sub" });
+  if (!summary.placeId) {
+    if (!placeList.length) return el("p", { class: "sub" }, L("adminNoPlaceForZones"));
+    const pick = el("select", {}, placeList.map((p) => el("option", { value: p.placeId }, p.name)));
+    return el("div", { class: "zoneGen" }, el("span", { class: "sub" }, L("adminHostAt")), pick,
+      el("button", { type: "button", class: "btn small", onclick: async () => {
+        try {
+          await api.setEventPlace(summary.eventId, pick.value);
+          await refresh();
+        } catch (err) { msg.textContent = L("errorPrefix", err.message); }
+      } }, L("adminAttachPlace")), msg);
+  }
+  const gran = el("select", {}, ZONE_GRANULARITIES.map((g) => el("option", { value: g }, L(`granularity_${g}`))));
+  return el("div", { class: "zoneGen" }, el("span", { class: "sub" }, L("adminZonesFromMap")), gran,
+    el("button", { type: "button", class: "btn small", onclick: async () => {
+      if (!window.confirm(L("adminZonesReplaceConfirm"))) return;
+      try {
+        openEventDetail = await api.zonesFromPlace(summary.eventId, gran.value);
+        await refresh();
+      } catch (err) { msg.textContent = L("errorPrefix", err.message); }
+    } }, L("adminGenerateZones")), msg);
+}
+
 // --- New event ------------------------------------------------------------------------
 
 const form = $("newEventModal");
@@ -736,6 +1000,11 @@ function fillClientSelect(selected) {
   if (selected) form.elements.clientId.value = selected;
 }
 
+form.elements.placeId.addEventListener("change", () => {
+  const p = placeList.find((x) => x.placeId === form.elements.placeId.value);
+  if (p && !form.elements.venue.value.trim()) form.elements.venue.value = p.name;
+});
+
 form.elements.clientId.addEventListener("change", () => {
   if (form.elements.clientId.value !== NEW_CLIENT) return;
   openClientModal((created) => {
@@ -750,6 +1019,7 @@ $("newEventBtn").addEventListener("click", () => {
   $("zoneRows").replaceChildren();
   addZoneRow();
   fillClientSelect(clients[0]?.clientId);
+  form.elements.placeId.replaceChildren(el("option", { value: "" }, L("adminNoPlace")), ...placeList.map((p) => el("option", { value: p.placeId }, `${p.name} (${enumLabel("placeType", p.placeType)})`)));
   fillSelect(form.elements.eventType, EVENT_TYPES, "eventType", "sports_game");
   fillSelect(form.elements.defaultUserType, USER_TYPES, "userType", "fans");
   // Default to tonight 20:00 local, a sensible starting point to edit.
@@ -799,6 +1069,7 @@ form.addEventListener("submit", async (ev) => {
       startTimeUtc: new Date(form.elements.start.value).toISOString(), // datetime-local is local time; send UTC
       zones,
     };
+    if (form.elements.placeId.value) payload.placeId = form.elements.placeId.value;
     const beaconUuid = form.elements.beaconUuid.value.trim();
     if (beaconUuid) payload.beaconUuid = beaconUuid;
     const center = form.elements.venueCenter.value.trim();
@@ -818,6 +1089,8 @@ form.addEventListener("submit", async (ev) => {
   $("formError").textContent = "";
   try {
     const created = await api.createEvent(payload);
+    // At a place with no zones typed in: one zone per section of its map.
+    if (payload.placeId && !payload.zones.length) await api.zonesFromPlace(created.eventId, "section").catch(() => null);
     form.classList.remove("open");
     await refresh();
     openDrawer(created.eventId);
