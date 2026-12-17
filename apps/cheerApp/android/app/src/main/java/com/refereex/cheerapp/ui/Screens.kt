@@ -255,6 +255,21 @@ fun ShowScreen(vm: ShowViewModel) {
                 modifier = Modifier.fillMaxSize(),
             )
         }
+        stage.hint?.let { hint ->
+            Text(
+                hint,
+                color = Color.White,
+                fontSize = 30.sp,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                lineHeight = 36.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(start = 20.dp, end = 20.dp, bottom = 90.dp)
+                    .background(Color.Black.copy(alpha = 0.72f), androidx.compose.foundation.shape.RoundedCornerShape(18.dp))
+                    .padding(horizontal = 22.dp, vertical = 14.dp),
+            )
+        }
 
         Column(
             Modifier

@@ -156,6 +156,23 @@ struct ShowView: View {
             if let player = stage.videoPlayer {
                 PlayerLayerView(player: player).ignoresSafeArea()
             }
+            if let hint = stage.hint {
+                VStack {
+                    Spacer()
+                    Text(hint)
+                        .font(.system(size: 30, weight: .bold))
+                        .multilineTextAlignment(.center)
+                        .minimumScaleFactor(0.6)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 22).padding(.vertical, 14)
+                        .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 18))
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 90)
+                        .accessibilityAddTraits(.updatesFrequently)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .center) {

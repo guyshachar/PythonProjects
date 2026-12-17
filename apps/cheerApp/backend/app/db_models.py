@@ -7,7 +7,7 @@ evolve independently of storage details.
     places ─< events
     clients ─< events ─< zones
                   │  ─< event_users          (participants + their latest fused location)
-                  └─< event_plays >─ plays ─< play_actions
+                  └─< event_plays >─ plays ─< play_effects
                                         └──< play_assets
 
 A play is shared: event_plays only points at it, so editing a play changes
@@ -102,8 +102,8 @@ class PlayORM(Base):
     updated_at: Mapped[datetime] = mapped_column(_UtcDateTime)
 
     assets: Mapped[list["PlayAssetORM"]] = relationship(cascade="all, delete-orphan", order_by="PlayAssetORM.asset_id")
-    actions: Mapped[list["PlayActionORM"]] = relationship(
-        cascade="all, delete-orphan", order_by="PlayActionORM.offset_ms"
+    effects: Mapped[list["PlayEffectORM"]] = relationship(
+        cascade="all, delete-orphan", order_by="PlayEffectORM.offset_ms"
     )
 
 
@@ -117,16 +117,17 @@ class PlayAssetORM(Base):
     sha256: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
-class PlayActionORM(Base):
-    __tablename__ = "play_actions"
+class PlayEffectORM(Base):
+    __tablename__ = "play_effects"
 
     play_id: Mapped[str] = mapped_column(ForeignKey("plays.play_id", ondelete="CASCADE"), primary_key=True)
-    action_id: Mapped[str] = mapped_column(String, primary_key=True)
+    effect_id: Mapped[str] = mapped_column(String, primary_key=True)
     offset_ms: Mapped[int]
     duration_ms: Mapped[int]
     type: Mapped[str]
     params: Mapped[dict] = mapped_column(JSONB)
     zones: Mapped[list[str]] = mapped_column(JSONB)
+    hint: Mapped[str | None] = mapped_column(String, nullable=True)  # shown on the fan's screen
 
 
 class EventPlayORM(Base):
@@ -170,17 +171,20 @@ class EventUserORM(Base):
     account_id: Mapped[str | None] = mapped_column(
         ForeignKey("accounts.account_id", ondelete="SET NULL"), nullable=True, index=True
     )
-    # Action types this fan lets their phone perform (app setting); NULL = every type.
-    allowed_action_types: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    # Effect types this fan lets their phone perform (app setting); NULL = every type.
+    allowed_effect_types: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    platform: Mapped[str | None] = mapped_column(String, nullable=True)
+    device_model: Mapped[str | None] = mapped_column(String, nullable=True)
+    app_version: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class EventTypePolicyORM(Base):
-    """Action types allowed in each kind of event (admin-editable; app/policies.py has the
+    """Effect types allowed in each kind of event (admin-editable; app/policies.py has the
     defaults used for event types without a row)."""
     __tablename__ = "event_type_policies"
 
     event_type: Mapped[str] = mapped_column(String, primary_key=True)
-    allowed_action_types: Mapped[list[str]] = mapped_column(JSONB)
+    allowed_effect_types: Mapped[list[str]] = mapped_column(JSONB)
     updated_at: Mapped[datetime] = mapped_column(_UtcDateTime)
 
 

@@ -77,6 +77,16 @@ final class ShowViewModel: ObservableObject {
     }
 
     /// Skip cues of a type the fan switched off.
+    /// Show each effect's hint (if any) over the stage while it runs.
+    private static func hinted(_ renderers: [String: CueRenderer], on stage: StageState) -> [String: CueRenderer] {
+        renderers.mapValues { render in { cue in
+            let cancel = render(cue)
+            guard let hint = cue.hint, !hint.isEmpty else { return cancel }
+            let token = stage.showHint(hint, forMs: max(1500, cue.durationMs))
+            return { stage.clearHint(token); cancel?() }
+        } }
+    }
+
     private static func gated(_ renderers: [String: CueRenderer], by perms: ActionPermissions) -> [String: CueRenderer] {
         renderers.mapValues { render in { [weak perms] cue in (perms?.allows(cue.type) ?? true) ? render(cue) : nil } }
     }
@@ -87,7 +97,7 @@ final class ShowViewModel: ObservableObject {
         let api = self.api, auth = self.auth, allowed = permissions.list
         Task {
             let token = await auth.accessToken(api)
-            _ = try? await api.joinEvent(t.eventId, userId: userId, userType: nil, accessToken: token, allowedActionTypes: allowed)
+            _ = try? await api.joinEvent(t.eventId, userId: userId, userType: nil, accessToken: token, allowedEffectTypes: allowed)
         }
     }
 
@@ -111,6 +121,11 @@ final class ShowViewModel: ObservableObject {
     func retry() { if let t = target { join(t) } }
 
     func leave() {
+        if let t = target, let userId = joinedUserId {
+            let api = self.api
+            Task.detached { await api.leaveEvent(t.eventId, userId: userId) }
+        }
+        joinedUserId = nil
         pushedRuns.removeAll()
         onPushed = nil
         if let t = target { ShowReminders.shared.cancel(eventId: t.eventId) }
@@ -167,7 +182,6 @@ final class ShowViewModel: ObservableObject {
         let api = ApiClient(baseUrl: serverUrl)
         let event = try await api.getEvent(t.eventId)
         phase = .syncing(eventName: event.name)
-        openPresence(api, t.eventId)
 
         guard let timeURL = api.timeURL else { throw ApiError(message: "Bad server URL", status: 0) }
         let sync = TimeSync(url: timeURL)
@@ -191,10 +205,11 @@ final class ShowViewModel: ObservableObject {
         let auth = self.auth
         let allowed = permissions.list
         joinedUserId = rep.userId
+        openPresence(api, t.eventId)
         Task {
             let token = await auth.accessToken(api)
             _ = try? await api.joinEvent(t.eventId, userId: rep.userId, userType: t.userType, accessToken: token,
-                                         allowedActionTypes: allowed)
+                                         allowedEffectTypes: allowed)
         }
         if let s = seat { _ = await rep.setSeat(s) }
         rep.start()
@@ -234,7 +249,7 @@ final class ShowViewModel: ObservableObject {
             }
             for sp in p.plays where engines[sp.scheduleId] == nil {
                 let engine = CueEngine(timeline: sp.timeline(), zoneId: { [weak self] in self?.zoneId ?? "ALL" },
-                                       serverNow: sync.serverNow, renderers: Self.gated(r.all(), by: permissions))
+                                       serverNow: sync.serverNow, renderers: Self.gated(Self.hinted(r.all(), on: stage), by: permissions))
                 engines[sp.scheduleId] = (sp.version, engine)
                 engine.start()
             }
@@ -321,7 +336,7 @@ final class ShowViewModel: ObservableObject {
 
     /// Presence for the admin's device count only; reconnects quietly every 5s.
     private func openPresence(_ api: ApiClient, _ eventId: String) {
-        guard let url = api.presenceURL(eventId) else { return }
+        guard let url = api.presenceURL(eventId, userId: joinedUserId) else { return }
         let ws = api.session.webSocketTask(with: url)
         presence = ws
         ws.resume()

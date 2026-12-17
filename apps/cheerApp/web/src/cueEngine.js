@@ -146,6 +146,42 @@ export class CueEngine {
   }
 }
 
+// --- Effect hints -------------------------------------------------------------
+// An effect may carry hint text ("Raise your phone!"): shown as a caption over the
+// stage for the effect's duration. The newest hint wins; each only clears its own.
+
+let hintEl = null;
+let hintOwner = null;
+
+function hintCaption() {
+  if (hintEl?.isConnected) return hintEl;
+  hintEl = document.createElement("div");
+  hintEl.id = "cueHint";
+  hintEl.setAttribute("role", "status");
+  hintEl.style.cssText = "position:fixed;left:50%;bottom:calc(14vh + env(safe-area-inset-bottom));transform:translateX(-50%);"
+    + "max-width:88vw;padding:14px 22px;border-radius:18px;background:rgba(0,0,0,.72);color:#fff;"
+    + "font:700 clamp(22px,6.5vw,40px)/1.25 system-ui,-apple-system,sans-serif;text-align:center;"
+    + "z-index:50;pointer-events:none;display:none;unicode-bidi:plaintext;";
+  document.body.appendChild(hintEl);
+  return hintEl;
+}
+
+/** Wrap renderers so a cue's hint shows while it runs (and goes away if it's cut short). */
+export function withHints(renderers) {
+  return Object.fromEntries(Object.entries(renderers).map(([type, render]) => [type, (cue) => {
+    const cancel = render(cue);
+    if (!cue.hint) return cancel;
+    const el = hintCaption();
+    const owner = {};
+    hintOwner = owner;
+    el.textContent = cue.hint;
+    el.style.display = "block";
+    const clear = () => { if (hintOwner === owner) { el.style.display = "none"; hintOwner = null; } };
+    const handle = setTimeout(clear, Math.max(1500, cue.durationMs ?? 0));
+    return () => { clearTimeout(handle); clear(); if (typeof cancel === "function") cancel(); };
+  }]));
+}
+
 // --- Default effect renderers ---------------------------------------------
 // Registered by main.js; kept here as the reference implementation for the
 // web platform's cue -> visible/audible effect mapping.

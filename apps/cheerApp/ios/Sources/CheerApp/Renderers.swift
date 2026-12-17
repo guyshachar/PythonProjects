@@ -10,11 +10,25 @@ final class StageState: ObservableObject {
     @Published var background: Color = .black
     @Published var image: UIImage?
     @Published var videoPlayer: AVPlayer?
+    @Published var hint: String?
     private var token = 0
+    private var hintToken = 0
+
+    /// Caption over the stage; the newest hint wins and each only clears itself.
+    func showHint(_ text: String, forMs ms: Int64) -> Int {
+        hintToken += 1
+        let mine = hintToken
+        hint = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(ms))) { [weak self] in self?.clearHint(mine) }
+        return mine
+    }
+
+    func clearHint(_ t: Int) { if t == hintToken { hint = nil } }
 
     func take() -> Int { token += 1; return token }
     func resetIf(_ t: Int) { if t == token { clear() } }
     func clear() {
+        hint = nil
         background = .black
         image = nil
         videoPlayer = nil

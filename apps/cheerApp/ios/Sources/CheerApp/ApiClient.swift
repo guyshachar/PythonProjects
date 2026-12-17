@@ -33,16 +33,26 @@ final class ApiClient: @unchecked Sendable {
         try await post("/events/\(enc(eventId))/location", report)
     }
 
-    /// Every play scheduled in the event (possibly none yet), with actions and assets.
+    /// Every play scheduled in the event (possibly none yet), with effects and assets.
     func getProgram(_ eventId: String) async throws -> Program { try await get("/events/\(enc(eventId))/program") }
 
     /// Register as a participant. userType nil -> the event's default user type. A signed-in
     /// fan passes their access token so the participation is linked to their account.
     func joinEvent(_ eventId: String, userId: String, userType: String?, accessToken: String? = nil,
-                   allowedActionTypes: [String]? = nil) async throws -> EventUser {
+                   allowedEffectTypes: [String]? = nil) async throws -> EventUser {
         try await send("POST", "/events/\(enc(eventId))/users",
-                       body: JoinRequest(userId: userId, userType: userType, allowedActionTypes: allowedActionTypes),
+                       body: JoinRequest(userId: userId, userType: userType, allowedEffectTypes: allowedEffectTypes),
                        headers: accessToken.map { ["Authorization": "Bearer \($0)"] } ?? [:])
+    }
+
+    /// The fan left: the server forgets this phone so the admin's counts drop right away.
+    /// Best effort - a phone that never says goodbye ages out of the counts anyway.
+    func leaveEvent(_ eventId: String, userId: String) async {
+        guard let url = URL(string: "\(baseUrl)/events/\(enc(eventId))/users/\(enc(userId))") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        req.timeoutInterval = 5
+        _ = try? await session.data(for: req)
     }
 
     /// Generic call with extra headers (sign-in endpoints). A JSON `null` body decodes as nil
@@ -63,9 +73,10 @@ final class ApiClient: @unchecked Sendable {
 
     /// Fan-role connection to the event's live channel so the admin screen can count connected
     /// devices. Presence only: the show never depends on it.
-    func presenceURL(_ eventId: String) -> URL? {
+    /// userId tells the admin which joined phone this live connection is.
+    func presenceURL(_ eventId: String, userId: String?) -> URL? {
         let ws = baseUrl.hasPrefix("https") ? "wss" + baseUrl.dropFirst(5) : "ws" + baseUrl.dropFirst(4)
-        return URL(string: "\(ws)/events/\(enc(eventId))/live?role=fan")
+        return URL(string: "\(ws)/events/\(enc(eventId))/live?role=fan" + (userId.map { "&userId=\(enc($0))" } ?? ""))
     }
 
     /// Dev convenience: plays created against a local backend carry asset URLs like

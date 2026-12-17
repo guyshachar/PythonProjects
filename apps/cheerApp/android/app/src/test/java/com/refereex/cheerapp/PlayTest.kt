@@ -1,5 +1,6 @@
 package com.refereex.cheerapp
 
+import com.refereex.cheerapp.model.Play
 import com.refereex.cheerapp.model.Program
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -30,12 +31,23 @@ class PlayTest {
         assertEquals("2026-12-20T19:00:00Z", program.plays[1].timeline().startAtUtc)
     }
 
-    @Test fun `asset ids are namespaced per play, in assets and actions alike`() {
+    @Test fun `asset ids are namespaced per play, in assets and effects alike`() {
         val sp = json.decodeFromString(Program.serializer(), wire).plays[0]
         assertEquals(listOf("p1/logo"), sp.play.namespacedAssets().map { it.assetId })
         val cues = sp.timeline().cues
         assertEquals("p1/logo", cues[0].assetId)
-        assertEquals("#FF0000", cues[1].hex) // non-asset actions untouched
+        assertEquals("#FF0000", cues[1].hex) // non-asset effects untouched
+    }
+
+    @Test fun `effects carry their hint, and the old actions name still reads`() {
+        val play = json.decodeFromString(Play.serializer(), """
+            {"playId":"p","clientId":"c","name":"N","effects":[{"id":"w","offsetMs":0,"durationMs":3000,
+             "type":"screen_paint","params":{"hex":"#00FF00"},"zones":["ALL"],"hint":"Raise your phone!"}]}
+        """.trimIndent())
+        assertEquals("Raise your phone!", play.effects.single().hint)
+        val old = json.decodeFromString(Program.serializer(), wire).plays[0].play
+        assertEquals(2, old.effects.size)
+        assertEquals(null, old.effects[0].hint)
     }
 
     @Test fun `editing the play or moving the run changes its version`() {

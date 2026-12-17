@@ -57,6 +57,19 @@
       display: flex; align-items: center; justify-content: center; background: #000;
       font: 16px/1.4 -apple-system, system-ui, sans-serif;
     }
+    #getApp {
+      position: fixed; left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 5;
+      background: #15181c; color: #fff; border: 1px solid #2a2f36; border-radius: 14px; padding: 14px;
+      font: 14px/1.45 -apple-system, system-ui, sans-serif; box-shadow: 0 10px 30px rgba(0,0,0,.5);
+    }
+    #getApp strong { display: block; font-size: 16px; margin-bottom: 4px; }
+    #getApp .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    #getApp a, #getApp button {
+      font: inherit; padding: 9px 14px; border-radius: 9px; border: 1px solid #3a4048; background: none;
+      color: #fff; text-decoration: none;
+    }
+    #getApp a.primary { background: #F28C1E; border-color: #F28C1E; color: #111; font-weight: 700; }
+    #getApp a[hidden] { display: none; }
     #joinBtn {
       padding: 16px 32px; font: inherit; color: #000; background: #0f0;
       border: none; border-radius: 8px;
@@ -94,6 +107,17 @@
     <div id="effectsList"></div>
     <div id="effectsFooter"></div>
     <button type="button" id="effectsClose">Close</button>
+  </div>
+  <!-- Shown on phones that opened a join link in the browser: the app wasn't installed (or the
+       link opened inside another app). Install it, open it, or carry on here. -->
+  <div id="getApp" hidden>
+    <strong id="getAppTitle"></strong>
+    <div id="getAppText"></div>
+    <div class="actions">
+      <a id="getAppInstall" class="primary" target="_blank" rel="noopener"></a>
+      <a id="getAppOpen"></a>
+      <button type="button" id="getAppDismiss"></button>
+    </div>
   </div>
   <div id="joinGate"><button id="joinBtn">Tap to join the show</button></div>
   <script type="module" src="./src/main.js?v=dev"></script>

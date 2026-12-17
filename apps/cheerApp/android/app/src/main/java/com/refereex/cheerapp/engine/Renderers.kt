@@ -23,13 +23,29 @@ class StageState {
     var background by mutableStateOf(Color.Black)
     var image by mutableStateOf<ImageBitmap?>(null)
     var videoPlayer by mutableStateOf<Player?>(null)
+    /** Caption over the stage while an effect with a hint runs; the newest wins. */
+    var hint by mutableStateOf<String?>(null)
     private var token = 0L
+    private var hintToken = 0L
+    private val hintHandler = Handler(Looper.getMainLooper())
+
+    fun showHint(text: String, forMs: Long): Long {
+        val mine = ++hintToken
+        hint = text
+        hintHandler.postDelayed({ clearHint(mine) }, forMs)
+        return mine
+    }
+
+    fun clearHint(t: Long) {
+        if (t == hintToken) hint = null
+    }
 
     fun take(): Long = ++token
     fun resetIf(t: Long) {
         if (t == token) clear()
     }
     fun clear() {
+        hint = null
         background = Color.Black
         image = null
         videoPlayer = null

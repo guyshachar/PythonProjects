@@ -4,11 +4,11 @@ Domain (docs/ARCHITECTURE.md "Data model"):
 
     Place 1──* Event                   (stadium / arena / concert hall + its seat map)
     Client 1──* Event *──* Play        (via EventPlay: a scheduled run of a play)
-                  │         └──* Action (flash / screen_paint / photo / audio / video)
+                  │         └──* Effect (flash / screen_paint / photo / audio / video)
                   ├──* Zone
                   └──* EventUser       (one anonymous participant per phone per event)
 
-A Play is a reusable, undated list of Actions owned by a Client. An Event
+A Play is a reusable, undated list of Effects owned by a Client. An Event
 schedules any number of Plays, each with its own start time (EventPlay), so
 the same Play can be shared across events — or run twice in one. The JSON
 shape of a Play is defined by ../../shared/play.schema.json (validated
@@ -20,18 +20,18 @@ from datetime import datetime, timezone
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, computed_field
 
 ClientType = Literal["team", "club", "theater", "stadium"]
 UserType = Literal["fans", "supporters", "public_crowd"]
 EventType = Literal["sports_game", "concert", "show", "opera"]
-ActionType = Literal["flash", "screen_paint", "photo", "audio", "video"]
+EffectType = Literal["flash", "screen_paint", "photo", "audio", "video"]
 AssetType = Literal["image", "video", "audio"]
 PlaceType = Literal["stadium", "arena", "concert"]
 ZoneGranularity = Literal["stand", "section", "row", "seat"]
 
-# Action types that reference a play asset via params.assetId.
-ASSET_ACTION_TYPES = {"photo", "video", "audio"}
+# Effect types that reference a play asset via params.assetId.
+ASSET_EFFECT_TYPES = {"photo", "video", "audio"}
 
 
 def _new_id(prefix: str) -> str:
@@ -144,6 +144,7 @@ class EventPlaceUpdate(BaseModel):
 
 class ZonesFromPlaceRequest(BaseModel):
     granularity: ZoneGranularity = "section"
+    lang: Literal["en", "he"] = "en"  # language of the generated zone names
 
 
 # --- Event & zones -----------------------------------------------------------
@@ -195,7 +196,7 @@ class Event(BaseModel):
     placeId: str | None = None
 
 
-# --- Play & actions ----------------------------------------------------------
+# --- Play & effects ----------------------------------------------------------
 
 class Asset(BaseModel):
     assetId: str
@@ -204,17 +205,24 @@ class Asset(BaseModel):
     sha256: str | None = None
 
 
-class Action(BaseModel):
+class Effect(BaseModel):
     id: str
     offsetMs: int = Field(ge=0)  # relative to the scheduled play's startAtUtc
     durationMs: int = Field(ge=0)
-    type: ActionType
+    type: EffectType
     params: dict
     zones: list[str] = Field(min_length=1)  # zone ids, or ["ALL"]
+    # Optional text shown on the fan's screen while the effect runs ("Raise your phone!").
+    hint: str | None = Field(default=None, max_length=140)
+
+
+def _was(new: str, old: str) -> AliasChoices:
+    """Accept a field under its old "action" name too (apps and scripts from before the rename)."""
+    return AliasChoices(new, old)
 
 
 class Play(BaseModel):
-    """A reusable, undated list of actions. Shared by every event that schedules it:
+    """A reusable, undated list of effects. Shared by every event that schedules it:
     editing a play changes it everywhere it's scheduled."""
     schemaVersion: Literal["v2"] = "v2"
     playId: str = Field(default_factory=lambda: _new_id("play"))
@@ -222,9 +230,16 @@ class Play(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=1000)
     assets: list[Asset] = Field(default_factory=list)
-    actions: list[Action] = Field(default_factory=list)
+    effects: list[Effect] = Field(default_factory=list, validation_alias=_was("effects", "actions"))
     createdAt: datetime = Field(default_factory=_now)
     updatedAt: datetime = Field(default_factory=_now)
+
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def actions(self) -> list[Effect]:
+        """Deprecated copy of effects: app builds up to 2026121707 / Android 3.0 (1) read this name."""
+        return self.effects
 
 
 class PlaySummary(BaseModel):
@@ -232,10 +247,10 @@ class PlaySummary(BaseModel):
     clientId: str
     name: str
     description: str | None
-    actionCount: int
+    effectCount: int
     assetCount: int
     durationMs: int
-    actionTypes: list[str]
+    effectTypes: list[str]
     usedByEvents: list[str]
     updatedAt: datetime
 
@@ -286,7 +301,11 @@ class JoinRequest(BaseModel):
     userId: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     userType: UserType | None = None  # None -> the event's defaultUserType
     # What the fan lets their phone do (app setting). None -> unchanged (every type on first join).
-    allowedActionTypes: list[ActionType] | None = None
+    allowedEffectTypes: list[EffectType] | None = Field(default=None, validation_alias=_was("allowedEffectTypes", "allowedActionTypes"))
+    # The phone itself, for the admin's device list. Never a hardware id.
+    platform: Literal["ios", "android", "web"] | None = None
+    deviceModel: str | None = Field(default=None, max_length=60)
+    appVersion: str | None = Field(default=None, max_length=30)
 
 
 class EventUser(BaseModel):
@@ -297,10 +316,39 @@ class EventUser(BaseModel):
     source: str
     joinedAt: datetime
     lastSeenAt: datetime
-    allowedActionTypes: list[ActionType] | None = None  # None = every type
+    allowedEffectTypes: list[EffectType] | None = None  # None = every type
 
 
 # --- Admin monitoring --------------------------------------------------------
+
+class DeviceInfo(BaseModel):
+    """One phone in an event, for the admin's device list (GET /events/{id}/devices)."""
+    userId: str  # random per phone per event - the device's unique id in CheerApp
+    userType: UserType
+    platform: str | None = None
+    deviceModel: str | None = None
+    appVersion: str | None = None
+    connected: bool  # on the live channel now ("Devices" count)
+    located: bool  # sent a location in the last LOCATION_ACTIVE_WINDOW ("Located" count)
+    zoneId: str | None = None
+    zoneLabel: str | None = None
+    source: str
+    confidence: str
+    inVenue: bool | None = None
+    joinedAt: datetime
+    lastSeenAt: datetime
+    allowedEffectTypes: list[EffectType] | None = None
+    # Only when the fan signed in (optional for fans).
+    accountId: str | None = None
+    mobile: str | None = None
+    name: str | None = None
+
+
+class DeviceList(BaseModel):
+    devices: list[DeviceInfo]
+    # Live connections from app versions that don't say which phone they are.
+    unidentifiedConnections: int = 0
+
 
 EventStatus = Literal["draft", "scheduled", "live", "ended"]
 
@@ -328,7 +376,7 @@ class EventSummary(BaseModel):
     placeId: str | None = None
     status: EventStatus
     playCount: int = 0
-    actionCount: int = 0
+    effectCount: int = 0
     nextPlayName: str | None = None
     nextPlayStartAtUtc: datetime | None = None
     programStartAtUtc: datetime | None = None
@@ -431,21 +479,21 @@ class Crowd(BaseModel):
     unassigned: int
     outsideVenue: int
     byUserType: dict[str, int]
-    # Joined phones whose fan allows each action type (the rest switched it off in the app).
-    allowByActionType: dict[str, int] = Field(default_factory=dict)
+    # Joined phones whose fan allows each effect type (the rest switched it off in the app).
+    allowByEffectType: dict[str, int] = Field(default_factory=dict)
     zones: list[CrowdZone]
     points: list[CrowdPoint]
 
 
-# --- Event-type action policy ------------------------------------------------
+# --- Event-type effect policy ------------------------------------------------
 
 class EventTypePolicy(BaseModel):
-    """Which action types plays may use in this kind of event (e.g. opera: no flash or audio).
-    Fans can switch off more on their own phone (JoinRequest.allowedActionTypes)."""
+    """Which effect types plays may use in this kind of event (e.g. opera: no flash or audio).
+    Fans can switch off more on their own phone (JoinRequest.allowedEffectTypes)."""
     eventType: EventType
-    allowedActionTypes: list[ActionType]
+    allowedEffectTypes: list[EffectType]
     isDefault: bool = False  # true until an admin saves it
 
 
 class EventTypePolicyUpdate(BaseModel):
-    allowedActionTypes: list[ActionType]
+    allowedEffectTypes: list[EffectType] = Field(validation_alias=_was("allowedEffectTypes", "allowedActionTypes"))

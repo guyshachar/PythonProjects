@@ -123,3 +123,80 @@ def test_templates_are_valid_and_fit_the_map(admin, kind):
     places.validate(place.layout)
     pts = places.seat_points(place.layout)
     assert pts and all(0 <= s.x <= 1000 and 0 <= s.y <= 1000 for s in pts)
+
+
+def test_join_qr_code_for_event_and_zone(admin):
+    e = _event(admin, _place(admin)["placeId"])
+    eid = e["eventId"]
+    r = admin.get(f"/events/{eid}/join-qr.svg")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("image/svg+xml") and b"<svg" in r.content
+    assert r.headers["x-join-url"].endswith(f"/join?event={eid}")
+    zones = admin.post(f"/events/{eid}/zones/from-place", json={"granularity": "section"}).json()["zones"]
+    token = zones[0]["qrToken"]
+    r = admin.get(f"/events/{eid}/join-qr.svg", params={"qr": token, "userType": "supporters"})
+    assert r.status_code == 200 and f"qr={token}" in r.headers["x-join-url"] and "userType=supporters" in r.headers["x-join-url"]
+    assert admin.get(f"/events/{eid}/join-qr.svg", params={"qr": "not-a-zone"}).status_code == 404
+    assert admin.get("/events/no_such_event/join-qr.svg").status_code == 404
+
+
+def test_app_link_files_and_join_redirect(admin):
+    aasa = admin.get("/.well-known/apple-app-site-association")
+    assert aasa.headers["content-type"] == "application/json"
+    detail = aasa.json()["applinks"]["details"][0]
+    assert detail["appIDs"] == ["BLLS9LPHDG.com.guyshachar.cheerapp"] and detail["components"][0]["/"] == "/join"
+    links = admin.get("/.well-known/assetlinks.json").json()
+    assert {t["target"]["package_name"] for t in links} == {"com.refereex.cheerapp", "com.refereex.cheerapp.dev"}
+    r = admin.get("/join?event=abc&qr=tok&userType=fans", follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "/web/index.html?event=abc&qr=tok&userType=fans"
+
+
+def test_leaving_drops_the_phone_from_every_count(admin):
+    import time
+
+    e = _event(admin, _place(admin)["placeId"])
+    eid = e["eventId"]
+    admin.post(f"/events/{eid}/zones/from-place", json={"granularity": "section"})
+    admin.post(f"/events/{eid}/users", json={"userId": "fan-leaving-1"})
+    admin.post(f"/events/{eid}/location", json={"userId": "fan-leaving-1", "seat": {"section": "A", "row": "1", "seat": "1"}})
+
+    def row():
+        return next(x for x in admin.get("/events").json() if x["eventId"] == eid)
+
+    with admin.websocket_connect(f"/events/{eid}/live?role=fan"):
+        time.sleep(0.2)
+        r = row()
+        assert (r["users"], r["locatedDevices"], r["connectedDevices"]) == (1, 1, 1)
+        assert admin.delete(f"/events/{eid}/users/fan-leaving-1").status_code == 204
+    time.sleep(0.2)
+    r = row()
+    assert (r["users"], r["locatedDevices"], r["connectedDevices"]) == (0, 0, 0)
+    assert admin.get(f"/events/{eid}/crowd").json()["totalDevices"] == 0
+    assert admin.delete(f"/events/{eid}/users/fan-leaving-1").status_code == 204  # leaving twice is fine
+
+
+def test_device_list_shows_each_phone_and_who_is_live(admin):
+    import time
+
+    e = _event(admin, _place(admin)["placeId"])
+    eid = e["eventId"]
+    admin.post(f"/events/{eid}/zones/from-place", json={"granularity": "section"})
+    admin.post(f"/events/{eid}/users", json={"userId": "dev-ios-0001", "platform": "ios", "deviceModel": "iPhone", "appVersion": "3.0 (2026121706)"})
+    admin.post(f"/events/{eid}/users", json={"userId": "dev-web-0002", "platform": "web"})
+    admin.post(f"/events/{eid}/location", json={"userId": "dev-ios-0001", "seat": {"section": "B", "row": "1", "seat": "2"}})
+    with admin.websocket_connect(f"/events/{eid}/live?role=fan&userId=dev-ios-0001"), admin.websocket_connect(f"/events/{eid}/live?role=fan"):
+        time.sleep(0.2)
+        d = admin.get(f"/events/{eid}/devices").json()
+    first, second = d["devices"]
+    assert first["userId"] == "dev-ios-0001" and first["connected"] and first["located"]
+    assert (first["platform"], first["deviceModel"], first["appVersion"]) == ("ios", "iPhone", "3.0 (2026121706)")
+    assert (first["zoneId"], first["zoneLabel"]) == ("B", "Floor · Section B")
+    assert first["mobile"] is None and first["name"] is None  # not signed in
+    assert second["userId"] == "dev-web-0002" and not second["connected"] and not second["located"]
+    assert d["unidentifiedConnections"] == 1
+
+
+def test_zone_names_in_hebrew(admin):
+    e = _event(admin, _place(admin)["placeId"])
+    zones = admin.post(f"/events/{e['eventId']}/zones/from-place", json={"granularity": "seat", "lang": "he"}).json()["zones"]
+    label = next(z["label"] for z in zones if z["zoneId"] == "A-r2-s1")
+    assert label == "גוש A · שורה 2 · כסא 1"

@@ -15,12 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db_models import (
+    AccountORM,
     PlaceORM,
     ClientORM,
     EventORM,
     EventPlayORM,
     EventUserORM,
-    PlayActionORM,
+    PlayEffectORM,
     PlayAssetORM,
     PlayORM,
     ZoneORM,
@@ -28,7 +29,7 @@ from app.db_models import (
 from app.models import (
     Place,
     PlaceLayout,
-    Action,
+    Effect,
     Asset,
     Client,
     Event,
@@ -244,19 +245,20 @@ def _event_from_orm(orm: EventORM) -> Event:
 
 # --- Plays -------------------------------------------------------------------
 
-def _play_children(play: Play) -> tuple[list[PlayAssetORM], list[PlayActionORM]]:
+def _play_children(play: Play) -> tuple[list[PlayAssetORM], list[PlayEffectORM]]:
     assets = [PlayAssetORM(asset_id=a.assetId, type=a.type, url=a.url, sha256=a.sha256) for a in play.assets]
-    actions = [
-        PlayActionORM(
-            action_id=a.id, offset_ms=a.offsetMs, duration_ms=a.durationMs, type=a.type, params=a.params, zones=a.zones
+    effects = [
+        PlayEffectORM(
+            effect_id=a.id, offset_ms=a.offsetMs, duration_ms=a.durationMs, type=a.type, params=a.params, zones=a.zones,
+            hint=a.hint,
         )
-        for a in play.actions
+        for a in play.effects
     ]
-    return assets, actions
+    return assets, effects
 
 
 async def put_play(session: AsyncSession, play: Play) -> Play:
-    assets, actions = _play_children(play)
+    assets, effects = _play_children(play)
     session.add(
         PlayORM(
             play_id=play.playId,
@@ -267,7 +269,7 @@ async def put_play(session: AsyncSession, play: Play) -> Play:
             created_at=play.createdAt,
             updated_at=play.updatedAt,
             assets=assets,
-            actions=actions,
+            effects=effects,
         )
     )
     try:
@@ -279,14 +281,14 @@ async def put_play(session: AsyncSession, play: Play) -> Play:
 
 
 async def replace_play(session: AsyncSession, play: Play) -> Play:
-    """Replaces name/description/assets/actions in place (keeps id, owner, createdAt)."""
+    """Replaces name/description/assets/effects in place (keeps id, owner, createdAt)."""
     orm = await _load_play(session, play.playId)
     orm.name = play.name
     orm.description = play.description
     orm.updated_at = play.updatedAt
-    orm.assets, orm.actions = [], []
+    orm.assets, orm.effects = [], []
     await session.flush()  # delete old children before inserting rows with the same keys
-    orm.assets, orm.actions = _play_children(play)
+    orm.assets, orm.effects = _play_children(play)
     await session.commit()
     return _play_from_orm(orm)
 
@@ -297,7 +299,7 @@ async def get_play(session: AsyncSession, play_id: str) -> Play | None:
 
 
 async def list_plays(session: AsyncSession, client_id: str | None = None) -> list[Play]:
-    stmt = select(PlayORM).options(selectinload(PlayORM.assets), selectinload(PlayORM.actions)).order_by(PlayORM.name)
+    stmt = select(PlayORM).options(selectinload(PlayORM.assets), selectinload(PlayORM.effects)).order_by(PlayORM.name)
     if client_id:
         stmt = stmt.where(PlayORM.client_id == client_id)
     return [_play_from_orm(p) for p in (await session.execute(stmt)).scalars().all()]
@@ -318,7 +320,7 @@ async def delete_play(session: AsyncSession, play_id: str) -> bool:
 
 
 async def _load_play(session: AsyncSession, play_id: str) -> PlayORM | None:
-    return await session.get(PlayORM, play_id, options=[selectinload(PlayORM.assets), selectinload(PlayORM.actions)])
+    return await session.get(PlayORM, play_id, options=[selectinload(PlayORM.assets), selectinload(PlayORM.effects)])
 
 
 def _play_from_orm(orm: PlayORM) -> Play:
@@ -331,9 +333,10 @@ def _play_from_orm(orm: PlayORM) -> Play:
         createdAt=orm.created_at,
         updatedAt=orm.updated_at,
         assets=[Asset(assetId=a.asset_id, type=a.type, url=a.url, sha256=a.sha256) for a in orm.assets],
-        actions=[
-            Action(id=a.action_id, offsetMs=a.offset_ms, durationMs=a.duration_ms, type=a.type, params=a.params, zones=a.zones)
-            for a in orm.actions
+        effects=[
+            Effect(id=a.effect_id, offsetMs=a.offset_ms, durationMs=a.duration_ms, type=a.type, params=a.params, zones=a.zones,
+                   hint=a.hint)
+            for a in orm.effects
         ],
     )
 
@@ -369,7 +372,7 @@ async def get_programs(session: AsyncSession, event_ids: list[str] | None = None
         .order_by(EventPlayORM.start_at_utc)
         .options(
             selectinload(EventPlayORM.play).selectinload(PlayORM.assets),
-            selectinload(EventPlayORM.play).selectinload(PlayORM.actions),
+            selectinload(EventPlayORM.play).selectinload(PlayORM.effects),
         )
     )
     if event_ids is not None:
@@ -446,11 +449,25 @@ async def users_by_type(session: AsyncSession, event_id: str) -> dict[str, int]:
 
 
 async def users_allowing(session: AsyncSession, event_id: str, types: list[str]) -> dict[str, int]:
-    """Joined phones per action type whose fan allows it (NULL preference = allows everything)."""
+    """Joined phones per effect type whose fan allows it (NULL preference = allows everything)."""
     prefs = (await session.execute(
-        select(EventUserORM.allowed_action_types).where(EventUserORM.event_id == event_id)
+        select(EventUserORM.allowed_effect_types).where(EventUserORM.event_id == event_id)
     )).scalars().all()
     return {t: sum(1 for p in prefs if p is None or t in p) for t in types}
+
+
+async def event_devices(session: AsyncSession, event_id: str) -> list[tuple[EventUserORM, AccountORM | None]]:
+    rows = (await session.execute(
+        select(EventUserORM, AccountORM).outerjoin(AccountORM, AccountORM.account_id == EventUserORM.account_id)
+        .where(EventUserORM.event_id == event_id).order_by(EventUserORM.updated_at.desc()))).all()
+    return [(u, a) for u, a in rows]
+
+
+async def delete_event_user(session: AsyncSession, event_id: str, user_id: str) -> bool:
+    result = await session.execute(
+        delete(EventUserORM).where(EventUserORM.event_id == event_id, EventUserORM.user_id == user_id))
+    await session.commit()
+    return result.rowcount > 0
 
 
 async def purge_stale_users(session: AsyncSession, older_than: datetime) -> None:

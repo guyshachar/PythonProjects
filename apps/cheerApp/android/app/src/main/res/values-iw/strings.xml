@@ -32,13 +32,13 @@
     <string name="location_src_qr">סריקת QR</string>
     <string name="location_src_gps">GPS</string>
     <string name="seat_button">המושב שלי</string>
-    <string name="seat_button_set">יציע %1$s · שורה %2$s · כיסא %3$s</string>
+    <string name="seat_button_set">יציע %1$s · שורה %2$s · כסא %3$s</string>
     <string name="seat_title">המושב שלי</string>
     <string name="seat_hint">הזינו את המושב שעל הכרטיס כדי ש-CheerApp תדע בדיוק איפה אתם.</string>
     <string name="seat_gate">שער</string>
     <string name="seat_section">יציע</string>
     <string name="seat_row">שורה</string>
-    <string name="seat_seat">כיסא</string>
+    <string name="seat_seat">כסא</string>
     <string name="seat_save">שמירה</string>
     <string name="seat_clear">ניקוי</string>
     <string name="seat_close">סגירה</string>

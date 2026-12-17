@@ -57,6 +57,14 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="cheerapp" android:host="join" />
             </intent-filter>
+            <!-- App Links: https://api-cheerapp.refereex.com/join?... (QR codes, shared links) open
+                 the app when installed, verified against the server's /.well-known/assetlinks.json. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="api-cheerapp.refereex.com" android:path="/join" />
+            </intent-filter>
         </activity>
         <receiver android:name=".reminders.ReminderReceiver" android:exported="false" />
     </application>

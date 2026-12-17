@@ -2,7 +2,7 @@
 app/repository.py). Not wired into any other product's DI container on
 purpose — see ../README.md.
 
-Data model: Client → Events → scheduled Plays (shared, reusable) → Actions,
+Data model: Client → Events → scheduled Plays (shared, reusable) → Effects,
 plus Event → Users (anonymous participants). See app/models.py.
 """
 from __future__ import annotations
@@ -30,7 +30,10 @@ from app.auth import CurrentUser, optional_user, require_admin
 from app import repository as repo
 from app.db import engine, get_session
 from app.models import (
-    ASSET_ACTION_TYPES,
+    DeviceInfo,
+    DeviceList,
+    UserType,
+    ASSET_EFFECT_TYPES,
     CheckinRequest,
     CheckinResponse,
     Client,
@@ -172,24 +175,24 @@ def _validate_play(play: Play) -> None:
             status_code=422,
             detail=[f"{'/'.join(str(p) for p in e.path)}: {e.message}" for e in errors],
         )
-    if len({a.id for a in play.actions}) != len(play.actions):
-        raise HTTPException(status_code=422, detail="action ids must be unique within a play")
+    if len({a.id for a in play.effects}) != len(play.effects):
+        raise HTTPException(status_code=422, detail="effect ids must be unique within a play")
     # JSON Schema can't express "assetId must exist in assets[]" — check it here,
     # so a dangling reference fails now, not as a missing render at showtime
     # (the whole point of pre-fetching assets, docs/ARCHITECTURE.md §5).
     known = {a.assetId for a in play.assets}
     missing = sorted(
-        {a.params["assetId"] for a in play.actions if a.type in ASSET_ACTION_TYPES and a.params.get("assetId") not in known}
+        {a.params["assetId"] for a in play.effects if a.type in ASSET_EFFECT_TYPES and a.params.get("assetId") not in known}
     )
     if missing:
-        raise HTTPException(status_code=422, detail=f"action(s) reference assetId(s) not present in play.assets: {missing}")
+        raise HTTPException(status_code=422, detail=f"effect(s) reference assetId(s) not present in play.assets: {missing}")
 
 
 def _zone_conflicts(play: Play, event: Event) -> list[str]:
-    """Zone ids the play's actions target that this event doesn't have. A shared
+    """Zone ids the play's effects target that this event doesn't have. A shared
     play addresses zones by id, so every event scheduling it must define them."""
     have = {z.zoneId for z in event.zones} | {"ALL"}
-    return sorted({z for a in play.actions for z in a.zones if z not in have})
+    return sorted({z for a in play.effects for z in a.zones if z not in have})
 
 
 def _play_summary(play: Play, used_by: list[str]) -> PlaySummary:
@@ -198,10 +201,10 @@ def _play_summary(play: Play, used_by: list[str]) -> PlaySummary:
         clientId=play.clientId,
         name=play.name,
         description=play.description,
-        actionCount=len(play.actions),
+        effectCount=len(play.effects),
         assetCount=len(play.assets),
-        durationMs=max((a.offsetMs + a.durationMs for a in play.actions), default=0),
-        actionTypes=sorted({a.type for a in play.actions}),
+        durationMs=max((a.offsetMs + a.durationMs for a in play.effects), default=0),
+        effectTypes=sorted({a.type for a in play.effects}),
         usedByEvents=sorted(used_by),
         updatedAt=play.updatedAt,
     )
@@ -234,7 +237,7 @@ async def get_play(play_id: str, session: AsyncSession = Depends(get_session)) -
 
 @app.put("/plays/{play_id}", response_model=Play, dependencies=[Depends(require_admin)])
 async def update_play(play_id: str, body: Play, session: AsyncSession = Depends(get_session)) -> Play:
-    """Replaces a play's content. Because plays are shared, the new actions must
+    """Replaces a play's content. Because plays are shared, the new effects must
     still fit every event that schedules this play (zone ids) — otherwise 422."""
     existing = await repo.get_play(session, play_id)
     if not existing:
@@ -249,7 +252,7 @@ async def update_play(play_id: str, body: Play, session: AsyncSession = Depends(
         if b := policies.blocked_types(play, await policies.allowed_for(session, e.eventType)):
             blocked[e.eventId] = b
     if blocked:
-        raise HTTPException(status_code=422, detail=f"action types not allowed in events that schedule this play: {blocked}")
+        raise HTTPException(status_code=422, detail=f"effect types not allowed in events that schedule this play: {blocked}")
     return await repo.replace_play(session, play)
 
 
@@ -361,7 +364,7 @@ async def zones_from_place(event_id: str, body: ZonesFromPlaceRequest, session: 
         raise HTTPException(status_code=422, detail="event has no place")
     place = await _place_or_404(session, event.placeId)
     try:
-        zones = places.zones_from_layout(place, body.granularity)
+        zones = places.zones_from_layout(place, body.granularity, body.lang)
     except places.LayoutError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     for z in zones:
@@ -413,6 +416,96 @@ def _cacheable(request: Request, model) -> Response:
     return Response(content=body, media_type="application/json", headers=headers)
 
 
+# --- App links: one join link that opens the app when installed, the web page otherwise ---
+# QR codes and shared links point at https://<host>/join?event=...  iOS (Universal Links) and
+# Android (App Links) hand that URL straight to the installed app - which joins the event,
+# signed in or not - after checking the two files below. Without the app the phone loads
+# /join, which forwards to the web fan page; that page suggests installing the app.
+
+IOS_APP_IDS = ["BLLS9LPHDG.com.guyshachar.cheerapp"]
+ANDROID_APPS = {
+    # package: SHA-256 fingerprints of the signing certificates (debug builds; upload key).
+    # When the app reaches Google Play, add Play App Signing's certificate here too.
+    "com.refereex.cheerapp": [
+        "F1:D8:5C:4F:4F:08:01:E8:29:25:BB:5D:A0:99:D1:3C:48:BA:F8:8F:6F:6E:38:26:9E:FC:07:22:B0:0C:CB:49",
+        "3C:23:37:DF:24:E2:07:5E:8A:C8:BC:4E:8D:31:DA:8D:BC:8F:91:42:12:51:52:E4:40:94:4F:06:F1:F8:3A:6A",
+    ],
+    "com.refereex.cheerapp.dev": [
+        "3C:23:37:DF:24:E2:07:5E:8A:C8:BC:4E:8D:31:DA:8D:BC:8F:91:42:12:51:52:E4:40:94:4F:06:F1:F8:3A:6A",
+    ],
+}
+_WELL_KNOWN_CACHE = {"Cache-Control": "public, max-age=3600"}
+
+
+@app.get("/.well-known/apple-app-site-association", include_in_schema=False)
+async def apple_app_site_association() -> Response:
+    body = {
+        "applinks": {
+            # iOS 13+ reads "components"; older versions read "appID"/"paths".
+            "details": [{"appIDs": IOS_APP_IDS, "components": [{"/": "/join", "comment": "event join links"}],
+                         "appID": IOS_APP_IDS[0], "paths": ["/join"]}],
+        },
+    }
+    return Response(content=json.dumps(body), media_type="application/json", headers=_WELL_KNOWN_CACHE)
+
+
+@app.get("/.well-known/assetlinks.json", include_in_schema=False)
+async def android_asset_links() -> Response:
+    body = [
+        {"relation": ["delegate_permission/common.handle_all_urls"],
+         "target": {"namespace": "android_app", "package_name": pkg, "sha256_cert_fingerprints": certs}}
+        for pkg, certs in ANDROID_APPS.items()
+    ]
+    return Response(content=json.dumps(body), media_type="application/json", headers=_WELL_KNOWN_CACHE)
+
+
+@app.get("/join", include_in_schema=False)
+async def join_redirect(request: Request) -> Response:
+    """Reached only when the app isn't installed (or the link was opened inside another app's
+    browser): on to the web fan page with the same event/zone/seat parameters."""
+    query = request.url.query
+    return Response(status_code=302, headers={"Location": "/web/index.html" + (f"?{query}" if query else ""),
+                                               "Cache-Control": "no-store"})
+
+
+# --- Join QR codes ------------------------------------------------------------------
+
+def _join_url(request: Request, event_id: str, qr: str | None, user_type: str | None) -> str:
+    """The web fan page for this event: any phone camera opens it, no app needed. Built here,
+    never taken from the caller, so a CheerApp QR code can't be made to point elsewhere."""
+    from urllib.parse import urlencode
+    base = os.environ.get("CHEERAPP_PUBLIC_JOIN_URL") or f"{request.url.scheme}://{request.url.netloc}/join"
+    params = {"event": event_id} | ({"qr": qr} if qr else {}) | ({"userType": user_type} if user_type else {})
+    return f"{base}?{urlencode(params)}"
+
+
+@app.get("/events/{event_id}/join-qr.svg")
+async def join_qr(
+    event_id: str,
+    request: Request,
+    qr: str | None = Query(default=None, max_length=64),
+    userType: UserType | None = None,
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    """QR code of the event's join link (whole venue, or a zone with ?qr=<zone token>), to
+    scan from a screen, share or print. Public like the event itself, so <img> can load it."""
+    import io
+
+    import qrcode
+    import qrcode.image.svg
+
+    event = await _event_or_404(session, event_id)
+    if qr and qr not in {z.qrToken for z in event.zones}:
+        raise HTTPException(status_code=404, detail="unknown zone code")
+    url = _join_url(request, event_id, qr, userType)
+    img = qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage, box_size=10, border=2,
+                      error_correction=qrcode.constants.ERROR_CORRECT_M)
+    buf = io.BytesIO()
+    img.save(buf)
+    return Response(content=buf.getvalue(), media_type="image/svg+xml",
+                    headers={"Cache-Control": "public, max-age=300", "X-Join-Url": url})
+
+
 @app.get("/events/{event_id}", response_model=Event)
 async def get_event(event_id: str, request: Request, session: AsyncSession = Depends(get_session)) -> Response:
     return _cacheable(request, await _event_or_404(session, event_id))
@@ -426,7 +519,7 @@ async def _event_or_404(session: AsyncSession, event_id: str) -> Event:
 
 
 def _window(sp: ScheduledPlay) -> tuple[datetime, datetime]:
-    dur = max((a.offsetMs + a.durationMs for a in sp.play.actions), default=0)
+    dur = max((a.offsetMs + a.durationMs for a in sp.play.effects), default=0)
     return sp.startAtUtc, sp.startAtUtc + timedelta(milliseconds=dur)
 
 
@@ -470,7 +563,7 @@ async def list_events(session: AsyncSession = Depends(get_session)) -> list[Even
                 placeId=event.placeId,
                 status=status,
                 playCount=len(program),
-                actionCount=sum(len(sp.play.actions) for sp in program),
+                effectCount=sum(len(sp.play.effects) for sp in program),
                 nextPlayName=upcoming[0].play.name if upcoming else None,
                 nextPlayStartAtUtc=upcoming[0].startAtUtc if upcoming else None,
                 programStartAtUtc=min((s for s, _ in windows), default=None),
@@ -499,7 +592,7 @@ async def schedule_play(event_id: str, body: ScheduleRequest, session: AsyncSess
     if conflicts := _zone_conflicts(play, event):
         raise HTTPException(status_code=422, detail=f"play targets zones this event doesn't have: {conflicts}")
     if blocked := policies.blocked_types(play, await policies.allowed_for(session, event.eventType)):
-        raise HTTPException(status_code=422, detail=f"{event.eventType} events don't allow these action types: {blocked}")
+        raise HTTPException(status_code=422, detail=f"{event.eventType} events don't allow these effect types: {blocked}")
     ep = EventPlay(scheduleId=f"sched_{secrets.token_hex(6)}", eventId=event_id, playId=play.playId, startAtUtc=body.startAtUtc)
     return await repo.schedule_play(session, ep, _now())
 
@@ -519,7 +612,7 @@ async def run_now(event_id: str, body: RunNowRequest, session: AsyncSession = De
         raise HTTPException(status_code=422, detail=f"play targets zones this event doesn't have: {conflicts}")
     allowed = await policies.allowed_for(session, event.eventType)
     if blocked := policies.blocked_types(play, allowed):
-        raise HTTPException(status_code=422, detail=f"{event.eventType} events don't allow these action types: {blocked}")
+        raise HTTPException(status_code=422, detail=f"{event.eventType} events don't allow these effect types: {blocked}")
     start = (_now() + timedelta(seconds=body.leadSeconds)).replace(microsecond=0)
     ep = await repo.schedule_play(
         session, EventPlay(scheduleId=f"sched_{secrets.token_hex(6)}", eventId=event_id, playId=play.playId, startAtUtc=start), _now()
@@ -542,34 +635,34 @@ async def unschedule_play(event_id: str, schedule_id: str, session: AsyncSession
 
 @app.get("/events/{event_id}/program", response_model=Program)
 async def get_program(event_id: str, request: Request, session: AsyncSession = Depends(get_session)) -> Response:
-    """Every play scheduled in the event, with full actions + assets, in start
+    """Every play scheduled in the event, with full effects + assets, in start
     order — what fan clients pre-fetch and run. Clients re-poll it to pick up
     plays scheduled or edited after they joined."""
     event = await _event_or_404(session, event_id)
     allowed = set(await policies.allowed_for(session, event.eventType))
     plays = [
-        sp.model_copy(update={"play": sp.play.model_copy(update={"actions": [a for a in sp.play.actions if a.type in allowed]})})
+        sp.model_copy(update={"play": sp.play.model_copy(update={"effects": [a for a in sp.play.effects if a.type in allowed]})})
         for sp in await repo.get_program(session, event_id)
     ]
     return _cacheable(request, Program(eventId=event_id, plays=plays))
 
 
-# --- Event-type action policy (app/policies.py) -------------------------------
+# --- Event-type effect policy (app/policies.py) -------------------------------
 
 @app.get("/event-types", response_model=list[EventTypePolicy])
 async def list_event_type_policies(session: AsyncSession = Depends(get_session)) -> list[EventTypePolicy]:
-    """Which action types each kind of event allows. Public: apps can show it to fans."""
+    """Which effect types each kind of event allows. Public: apps can show it to fans."""
     return await policies.all_policies(session)
 
 
 @app.put("/event-types/{event_type}", response_model=EventTypePolicy, dependencies=[Depends(require_admin)])
 async def save_event_type_policy(event_type: str, body: EventTypePolicyUpdate,
                                  session: AsyncSession = Depends(get_session)) -> EventTypePolicy:
-    """Admin: set the allowed action types for an event type. Already-scheduled plays keep
-    running, but phones no longer receive the actions this removes."""
+    """Admin: set the allowed effect types for an event type. Already-scheduled plays keep
+    running, but phones no longer receive the effects this removes."""
     if event_type not in policies.EVENT_TYPES:
         raise HTTPException(status_code=404, detail="unknown event type")
-    return await policies.save(session, event_type, body.allowedActionTypes)
+    return await policies.save(session, event_type, body.allowedEffectTypes)
 
 
 # --- Users -------------------------------------------------------------------
@@ -599,8 +692,10 @@ async def join_event(
             "confidence": prior.confidence if prior else "none",
             "updated_at": now,
             **({"account_id": user.account_id} if user else {}),
-            **({"allowed_action_types": list(dict.fromkeys(body.allowedActionTypes))}
-               if body.allowedActionTypes is not None else {}),
+            **({"allowed_effect_types": list(dict.fromkeys(body.allowedEffectTypes))}
+               if body.allowedEffectTypes is not None else {}),
+            **{k: v for k, v in (("platform", body.platform), ("device_model", body.deviceModel),
+                                 ("app_version", body.appVersion)) if v},
         },
         insert_only=("joined_at", "source", "confidence"),
     )
@@ -614,8 +709,45 @@ async def join_event(
         source=row.source,
         joinedAt=row.joined_at,
         lastSeenAt=row.updated_at,
-        allowedActionTypes=row.allowed_action_types,
+        allowedEffectTypes=row.allowed_effect_types,
     )
+
+
+@app.get("/events/{event_id}/devices", response_model=DeviceList, dependencies=[Depends(require_admin)])
+async def event_devices(event_id: str, session: AsyncSession = Depends(get_session)) -> DeviceList:
+    """Every phone in the event: its CheerApp id, platform/model/app version, whether it's on
+    the live channel and located now, its zone, and - if the fan signed in - their mobile and
+    name. Connected phones first, then most recently seen."""
+    event = await _event_or_404(session, event_id)
+    labels = {z.zoneId: z.label for z in event.zones}
+    room = _rooms.get(event_id)
+    live = room.fan_user_ids() if room else set()
+    located_since = _now() - LOCATION_ACTIVE_WINDOW
+    devices = [
+        DeviceInfo(
+            userId=u.user_id, userType=u.user_type, platform=u.platform, deviceModel=u.device_model,
+            appVersion=u.app_version, connected=u.user_id in live,
+            located=bool(u.located_at and u.located_at >= located_since),
+            zoneId=u.zone_id, zoneLabel=labels.get(u.zone_id) if u.zone_id else None,
+            source=u.source, confidence=u.confidence, inVenue=u.in_venue,
+            joinedAt=u.joined_at, lastSeenAt=u.updated_at, allowedEffectTypes=u.allowed_effect_types,
+            accountId=a.account_id if a else None, mobile=a.mobile_no if a else None, name=a.name if a else None,
+        )
+        for u, a in await repo.event_devices(session, event_id)
+    ]
+    devices.sort(key=lambda d: (not d.connected, -d.lastSeenAt.timestamp()))
+    known = {d.userId for d in devices}
+    unidentified = (room.fan_count if room else 0) - len(live & known)
+    return DeviceList(devices=devices, unidentifiedConnections=max(0, unidentified))
+
+
+@app.delete("/events/{event_id}/users/{user_id}", status_code=204)
+async def leave_event(event_id: str, user_id: str, session: AsyncSession = Depends(get_session)) -> Response:
+    """The fan left the event (Leave in the app, or the web page closed): forget the phone, so
+    users / located / zone counts drop at once instead of after the location window. The
+    random per-event userId is the only handle, as for location reports."""
+    await repo.delete_event_user(session, event_id, user_id)
+    return Response(status_code=204)
 
 
 @app.post("/events/{event_id}/checkin", response_model=CheckinResponse)
@@ -661,7 +793,7 @@ async def report_location(
 ) -> LocationResult:
     """Fuses a user's seat / QR / beacon / GPS signals into one zone
     (app/location.py) and stores it on the user. The client should adopt the
-    returned zoneId for action scoping. Implicitly joins an unknown user with
+    returned zoneId for effect scoping. Implicitly joins an unknown user with
     the event's default user type."""
     event = await _event_or_404(session, event_id)
 
@@ -744,7 +876,7 @@ async def get_crowd(event_id: str, session: AsyncSession = Depends(get_session))
         unassigned=sum(1 for r in rows if r.zone_id is None),
         outsideVenue=sum(1 for r in rows if r.in_venue is False),
         byUserType=await repo.users_by_type(session, event_id),
-        allowByActionType=await repo.users_allowing(session, event_id, policies.ALL_ACTION_TYPES),
+        allowByEffectType=await repo.users_allowing(session, event_id, policies.ALL_EFFECT_TYPES),
         zones=zones,
         points=[
             CrowdPoint(lat=r.lat, lng=r.lng, accuracyM=r.accuracy_m or 0, zoneId=r.zone_id, source=r.source)
@@ -763,6 +895,10 @@ class _EventRoom:
     def __init__(self) -> None:
         self.connections: set[WebSocket] = set()
         self.fans: set[WebSocket] = set()  # subset of connections that joined with ?role=fan
+        self.fan_users: dict[WebSocket, str] = {}  # fan connection -> the phone's userId, if it said
+
+    def fan_user_ids(self) -> set[str]:
+        return set(self.fan_users.values())
 
     @property
     def fan_count(self) -> int:
@@ -771,6 +907,7 @@ class _EventRoom:
     def discard(self, ws: WebSocket) -> None:
         self.connections.discard(ws)
         self.fans.discard(ws)
+        self.fan_users.pop(ws, None)
 
     async def broadcast(self, message: dict) -> None:
         dead = []
@@ -788,7 +925,8 @@ _rooms: dict[str, _EventRoom] = {}
 
 @app.websocket("/events/{event_id}/live")
 async def live_control(
-    websocket: WebSocket, event_id: str, role: str = Query("operator"), token: str | None = Query(None)
+    websocket: WebSocket, event_id: str, role: str = Query("operator"), token: str | None = Query(None),
+    userId: str | None = Query(None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"),
 ) -> None:
     # Fan clients connect with ?role=fan so the admin screen can show a live
     # "devices connected" count per event (EventSummary.connectedDevices).
@@ -802,6 +940,8 @@ async def live_control(
     room.connections.add(websocket)
     if role == "fan":
         room.fans.add(websocket)
+        if userId:
+            room.fan_users[websocket] = userId
     try:
         while True:
             # Only an operator client is expected to send; fans just listen.
@@ -809,5 +949,8 @@ async def live_control(
             message = await websocket.receive_json()
             if role != "fan":
                 await room.broadcast(message)
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError, ValueError):
+        pass  # closed, dropped, or sent garbage
+    finally:
+        # However the connection ends, it stops counting as a connected device.
         room.discard(websocket)

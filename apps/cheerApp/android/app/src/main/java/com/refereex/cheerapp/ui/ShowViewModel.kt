@@ -285,6 +285,13 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
     fun retry() = target?.let(::join)
 
     fun leave() {
+        val left = target?.eventId to joinedUserId
+        if (left.first != null && left.second != null) {
+            // Not viewModelScope: leaving can be the ViewModel being cleared.
+            val api = ApiClient(serverUrl)
+            kotlinx.coroutines.GlobalScope.launch { api.leaveEvent(left.first!!, left.second!!) }
+        }
+        joinedUserId = null
         pushedRuns.clear()
         onPushed = null
         target?.let { ShowReminders.cancel(getApplication(), it.eventId) }
@@ -358,7 +365,6 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
         val api = ApiClient(serverUrl)
         val event = api.getEvent(t.eventId)
         phase = Phase.Syncing(event.name)
-        presence = api.openPresence(t.eventId, PresenceListener(api, t.eventId))
 
         val sync = TimeSync("${api.baseUrl}/time").also { timeSync = it }
         sync.start(viewModelScope)
@@ -381,6 +387,7 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
             // Register as a participant with the link's user type (or the event default).
             // Best-effort: location reports would create the user anyway.
             joinedUserId = rep.userId
+            presence = api.openPresence(t.eventId, rep.userId, PresenceListener(api, t.eventId))
             viewModelScope.launch {
                 val token = auth.accessToken(api)
                 account = auth.account
@@ -420,7 +427,15 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
             for (sp in p.plays) {
                 if (sp.scheduleId in engines) continue
                 val gated = r.all().mapValues { (_, render) ->
-                    CueRenderer { cue -> if (cue.type in allowedActionTypes || cue.type !in ACTION_TYPES) render.fire(cue) else null }
+                    CueRenderer { cue ->
+                        if (cue.type !in allowedActionTypes && cue.type in ACTION_TYPES) return@CueRenderer null
+                        val cancel = render.fire(cue)
+                        val hint = cue.hint?.takeIf { it.isNotBlank() } ?: return@CueRenderer cancel
+                        // The effect's hint shows over the stage while it runs.
+                        val token = stage.showHint(hint, maxOf(1500L, cue.durationMs))
+                        val stop: () -> Unit = { stage.clearHint(token); cancel?.invoke() }
+                        stop
+                    }
                 }
                 val engine = CueEngine(sp.timeline(), { zoneId }, sync::serverNow, gated)
                 engines[sp.scheduleId] = sp.version to engine
@@ -492,7 +507,7 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
             viewModelScope.launch {
                 delay(5000)
                 // presence === old also stops a second reconnect (onClosing then onClosed).
-                if (presence === old && target?.eventId == eventId) presence = api.openPresence(eventId, this@PresenceListener)
+                if (presence === old && target?.eventId == eventId) presence = api.openPresence(eventId, joinedUserId, this@PresenceListener)
             }
         }
     }

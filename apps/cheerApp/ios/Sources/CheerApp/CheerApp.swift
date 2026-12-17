@@ -19,7 +19,7 @@ struct CheerAppMain: App {
                 .onOpenURL { url in
                     if let t = JoinLink.parse(url.absoluteString) { vm.join(t) }
                 }
-                // Universal web join links handed to the app (if associated domains are set up later).
+                // Universal Links: https://api-cheerapp.refereex.com/join?... from a QR code or shared link.
                 .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
                     if let url = activity.webpageURL, let t = JoinLink.parse(url.absoluteString) { vm.join(t) }
                 }

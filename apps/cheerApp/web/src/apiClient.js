@@ -5,7 +5,7 @@
  */
 
 /** FastAPI error detail -> readable text: a string as-is; validation errors
- * as "actions.0.type: Input should be ..." lines. */
+ * as "effects.0.type: Input should be ..." lines. */
 function describeDetail(detail) {
   if (detail == null) return null;
   if (typeof detail === "string") return detail;
@@ -118,17 +118,17 @@ export class ApiClient {
     return this._post(`/events/${encodeURIComponent(eventId)}/checkin`, { qrToken });
   }
 
-  /** Every play scheduled in the event, with actions + assets, in start order.
+  /** Every play scheduled in the event, with effects + assets, in start order.
    * @returns {Promise<{eventId: string, plays: {scheduleId: string, startAtUtc: string, play: object}[]}>} */
   async getProgram(eventId) {
     return this._get(`/events/${encodeURIComponent(eventId)}/program`);
   }
 
   /** Register this phone as a participant. userType null -> the event's default. */
-  async joinEvent(eventId, userId, userType = null, allowedActionTypes = null) {
-    const body = { userId };
+  async joinEvent(eventId, userId, userType = null, allowedEffectTypes = null) {
+    const body = { userId, platform: "web", deviceModel: describeBrowser() };
     if (userType) body.userType = userType;
-    if (allowedActionTypes) body.allowedActionTypes = allowedActionTypes;
+    if (allowedEffectTypes) body.allowedEffectTypes = allowedEffectTypes;
     return this._post(`/events/${encodeURIComponent(eventId)}/users`, body);
   }
 
@@ -137,8 +137,8 @@ export class ApiClient {
     return this._send("GET", "/event-types");
   }
 
-  async saveEventTypePolicy(eventType, allowedActionTypes) {
-    return this._send("PUT", `/event-types/${encodeURIComponent(eventType)}`, { allowedActionTypes });
+  async saveEventTypePolicy(eventType, allowedEffectTypes) {
+    return this._send("PUT", `/event-types/${encodeURIComponent(eventType)}`, { allowedEffectTypes });
   }
 
   // --- Admin: places (venues + seat maps) ---
@@ -166,12 +166,16 @@ export class ApiClient {
     return this._get(`/place-templates/${encodeURIComponent(placeType)}`);
   }
 
+  async listDevices(eventId) {
+    return this._get(`/events/${encodeURIComponent(eventId)}/devices`);
+  }
+
   async setEventPlace(eventId, placeId) {
     return this._send("PUT", `/events/${encodeURIComponent(eventId)}/place`, { placeId });
   }
 
-  async zonesFromPlace(eventId, granularity) {
-    return this._post(`/events/${encodeURIComponent(eventId)}/zones/from-place`, { granularity });
+  async zonesFromPlace(eventId, granularity, lang = "en") {
+    return this._post(`/events/${encodeURIComponent(eventId)}/zones/from-place`, { granularity, lang });
   }
 
   // --- Admin: clients & plays ---
@@ -278,4 +282,14 @@ export class ApiClient {
     }
     return res.json();
   }
+}
+
+/** e.g. "iPhone · Safari", "Android · Chrome", "Mac · Chrome" - for the admin's device list. */
+function describeBrowser() {
+  const ua = navigator.userAgent;
+  const device = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android"
+    : /Macintosh/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "Browser";
+  const browser = /Edg\//.test(ua) ? "Edge" : /CriOS|Chrome\//.test(ua) ? "Chrome" : /FxiOS|Firefox\//.test(ua) ? "Firefox"
+    : /Safari\//.test(ua) ? "Safari" : "";
+  return browser ? `${device} · ${browser}` : device;
 }

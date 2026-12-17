@@ -21,6 +21,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        runCatching {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            com.refereex.cheerapp.model.DeviceDescription.appVersion = "${info.versionName} (${info.longVersionCode})"
+        }
         // Always-dark UI: force light system-bar icons regardless of the phone's theme.
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),

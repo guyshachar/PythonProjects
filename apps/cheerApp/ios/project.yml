@@ -27,6 +27,13 @@ targets:
     configFiles:
       Debug: Config/App.xcconfig
       Release: Config/App.xcconfig
+    # Universal Links: https://api-cheerapp.refereex.com/join?... (QR codes, shared links) open
+    # the app when installed; the server publishes the matching apple-app-site-association.
+    entitlements:
+      path: Config/CheerApp.entitlements
+      properties:
+        com.apple.developer.associated-domains:
+          - applinks:api-cheerapp.refereex.com
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.guyshachar.cheerapp

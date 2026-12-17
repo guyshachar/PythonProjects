@@ -130,6 +130,19 @@
     .chip { display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); font-size: 11px; color: var(--muted); margin: 1px 2px; }
     .modal.wide { width: min(760px, calc(100% - 32px)); }
     .sched { display: grid; grid-template-columns: 1fr 190px auto auto; gap: 8px; margin-top: 8px; }
+    .zone .row.links { margin-top: 6px; }
+    .zone .row.links code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .zone .devices { margin-inline-start: auto; font-weight: 600; }
+    .devicesWrap { max-height: 60vh; overflow: auto; }
+    table.devices td { vertical-align: top; font-size: 13px; }
+    table.devices code { font-size: 12px; }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-inline-end: 6px; background: var(--muted); }
+    .dot.live { background: #2ecc71; } .dot.located { background: #F6C21C; }
+    td.devicesLink { cursor: pointer; text-decoration: underline dotted; }
+    .qrBox { background: #fff; border-radius: 12px; padding: 14px; width: min(320px, 100%); margin: 10px auto; }
+    .qrBox img { display: block; width: 100%; height: auto; }
+    .qrLink { display: block; word-break: break-all; font-size: 12px; text-align: center; margin: 4px 0 10px; }
+    .btn.qr { padding: 4px 10px; }
     .placeEditor { display: grid; grid-template-columns: 1fr; gap: 12px; }
     #placeMap { width: 100%; max-width: 440px; justify-self: center; aspect-ratio: 1; background: #0e1114; border: 1px solid var(--line, #2a2f36); border-radius: 10px; }
     #standRows { overflow-x: auto; }
@@ -221,6 +234,7 @@
             <th data-i18n="adminColUsers">Users</th>
             <th class="hide-sm" data-i18n="adminColDevices">Devices</th>
             <th class="hide-sm" data-i18n="adminColLocated">Located</th>
+            <th data-i18n="adminColJoin">Join</th>
           </tr>
         </thead>
         <tbody id="rows"><tr><td colspan="8" class="empty" data-i18n="loading">Loading…</td></tr></tbody>
@@ -233,13 +247,13 @@
         <h2 data-i18n="adminPlaysTitle">Play library</h2>
         <button class="btn primary" id="newPlayBtn" data-i18n="adminNewPlay">New play</button>
       </div>
-      <p class="sub" data-i18n="adminPlaysHint">A play is a reusable set of actions. Schedule it in any number of events from the event's Program section.</p>
+      <p class="sub" data-i18n="adminPlaysHint">A play is a reusable set of effects. Schedule it in any number of events from the event's Program section.</p>
       <table>
         <thead>
           <tr>
             <th data-i18n="adminColPlay">Play</th>
             <th class="hide-sm" data-i18n="adminColClient">Client</th>
-            <th data-i18n="adminColActions">Actions</th>
+            <th data-i18n="adminColEffects">Effects</th>
             <th class="hide-sm" data-i18n="adminColDuration">Length</th>
             <th data-i18n="adminColUsedBy">Used by</th>
           </tr>
@@ -351,6 +365,38 @@
     </div>
   </form>
 
+  <!-- Devices in an event -->
+  <div class="modal wide" id="devicesModal">
+    <h2 id="devicesTitle"></h2>
+    <p class="sub" id="devicesSub"></p>
+    <div class="devicesWrap"><table class="devices">
+      <thead><tr>
+        <th data-i18n="adminDevStatus">Status</th>
+        <th data-i18n="adminDevDevice">Device</th>
+        <th data-i18n="adminDevId">Unique ID</th>
+        <th data-i18n="adminDevPerson">Name / mobile</th>
+        <th data-i18n="adminDevZone">Zone</th>
+        <th data-i18n="adminDevSeen">Joined / last seen</th>
+      </tr></thead>
+      <tbody id="deviceRows"></tbody>
+    </table></div>
+    <div class="actions"><button type="button" class="btn primary" data-close data-i18n="adminClose">Close</button></div>
+  </div>
+
+  <!-- Join QR code -->
+  <div class="modal" id="qrModal">
+    <h2 id="qrTitle"></h2>
+    <p class="sub" id="qrSub"></p>
+    <div class="qrBox"><img id="qrImg" alt="" /></div>
+    <code id="qrLink" class="qrLink"></code>
+    <div class="actions" style="flex-wrap:wrap">
+      <button type="button" class="btn" id="qrCopy" data-i18n="adminCopyLink">Copy link</button>
+      <button type="button" class="btn" id="qrShare" data-i18n="adminShare">Share</button>
+      <button type="button" class="btn" id="qrDownload" data-i18n="adminDownloadQr">Download QR</button>
+      <button type="button" class="btn primary" data-close data-i18n="adminClose">Close</button>
+    </div>
+  </div>
+
   <!-- New / edit place -->
   <form class="modal wide" id="placeModal" autocomplete="off">
     <h2 id="placeModalTitle" data-i18n="adminNewPlace">New place</h2>
@@ -409,8 +455,8 @@
       <label class="field"><span data-i18n="adminFieldPlayName">Play name</span><input type="text" name="name" required maxlength="120" /></label>
     </div>
     <label class="field"><span data-i18n="adminFieldDescription">Description</span><input type="text" name="description" maxlength="1000" /></label>
-    <label class="field"><span data-i18n="adminFieldPlayJson">Assets &amp; actions (JSON)</span><textarea class="json" name="json" spellcheck="false"></textarea></label>
-    <p class="sub" data-i18n="adminPlayJsonHint">Action types: flash {frequencyHz}, screen_paint {hex}, photo {assetId}, audio {assetId, volume?}, video {assetId}. zones: ["ALL"] or zone ids — every event that schedules the play must have them.</p>
+    <label class="field"><span data-i18n="adminFieldPlayJson">Assets &amp; effects (JSON)</span><textarea class="json" name="json" spellcheck="false"></textarea></label>
+    <p class="sub" data-i18n="adminPlayJsonHint">Effect types: flash {frequencyHz}, screen_paint {hex}, photo {assetId}, audio {assetId, volume?}, video {assetId}. zones: ["ALL"] or zone ids — every event that schedules the play must have them.</p>
     <div class="formError" id="playError"></div>
     <div class="actions">
       <button type="button" class="btn" id="deletePlayBtn" style="margin-inline-end:auto" data-i18n="adminDelete">Delete</button>

@@ -41,6 +41,8 @@ class ApiClient(baseUrl: String) {
         .build()
 
     private val json = Json { ignoreUnknownKeys = true }
+    // Join must send its defaulted device fields (platform/model/version), which plain Json omits.
+    private val joinJson = Json { encodeDefaults = true; explicitNulls = false }
     private val jsonType = "application/json".toMediaType()
 
     suspend fun getEvent(eventId: String): Event = get("/events/${enc(eventId)}")
@@ -52,18 +54,23 @@ class ApiClient(baseUrl: String) {
     suspend fun reportLocation(eventId: String, report: LocationReport): LocationResultDto =
         post("/events/${enc(eventId)}/location", json.encodeToString(LocationReport.serializer(), report))
 
-    /** Every play scheduled in the event (possibly none yet), with actions and assets. */
+    /** Every play scheduled in the event (possibly none yet), with effects and assets. */
     suspend fun getProgram(eventId: String): Program = get("/events/${enc(eventId)}/program")
 
     /** Register as a participant. userType null -> the event's default user type. */
+    /** The fan left: the server forgets this phone so the admin's counts drop right away. */
+    suspend fun leaveEvent(eventId: String, userId: String) {
+        runCatching { call("DELETE", "/events/${enc(eventId)}/users/${enc(userId)}", null, emptyMap()) }
+    }
+
     suspend fun joinEvent(
         eventId: String, userId: String, userType: String?, accessToken: String? = null,
-        allowedActionTypes: List<String>? = null,
+        allowedEffectTypes: List<String>? = null,
     ): EventUser =
         json.decodeFromString(
             call(
                 "POST", "/events/${enc(eventId)}/users",
-                json.encodeToString(JoinRequest.serializer(), JoinRequest(userId, userType, allowedActionTypes)),
+                joinJson.encodeToString(JoinRequest.serializer(), JoinRequest(userId, userType, allowedEffectTypes)),
                 accessToken?.let { mapOf("Authorization" to "Bearer $it") } ?: emptyMap(),
             )
         )
@@ -81,8 +88,10 @@ class ApiClient(baseUrl: String) {
      * Holds a fan-role connection to the event's live channel so the admin screen can count
      * connected devices. Presence only: the show never depends on it.
      */
-    fun openPresence(eventId: String, listener: WebSocketListener): WebSocket {
-        val wsUrl = baseUrl.replaceFirst("http", "ws") + "/events/${enc(eventId)}/live?role=fan"
+    fun openPresence(eventId: String, userId: String?, listener: WebSocketListener): WebSocket {
+        // userId tells the admin which joined phone this live connection is.
+        val wsUrl = baseUrl.replaceFirst("http", "ws") + "/events/${enc(eventId)}/live?role=fan" +
+            (userId?.let { "&userId=${enc(it)}" } ?: "")
         return http.newWebSocket(Request.Builder().url(wsUrl).build(), listener)
     }
 

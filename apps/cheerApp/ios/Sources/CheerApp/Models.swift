@@ -2,7 +2,7 @@ import Foundation
 
 // Mirrors shared/play.schema.json and backend/app/models.py (schema v2), same as the Android
 // app's model/Models.kt. A Client owns Events and a library of Plays; a Play is a reusable,
-// undated list of actions (flash, screen_paint, photo, audio, video); an Event schedules plays
+// undated list of effects (flash, screen_paint, photo, audio, video); an Event schedules plays
 // (its Program) and has Users (fans / supporters / public_crowd).
 
 /// Arbitrary JSON value - action params are free-form per action type.
@@ -87,6 +87,8 @@ struct Cue: Codable, Equatable {
     let type: String
     var params: [String: JSONValue]
     let zones: [String]
+    /// Optional text shown on the fan's screen while the effect runs.
+    var hint: String? = nil
 
     var assetId: String? { params["assetId"]?.string }
     var hex: String? { params["hex"]?.string }
@@ -101,19 +103,20 @@ struct Play: Codable, Equatable {
     let name: String
     var description: String?
     var assets: [Asset] = []
-    var actions: [Cue] = []
+    var effects: [Cue] = []
     var updatedAt: String?
 
     enum CodingKeys: String, CodingKey {
-        case schemaVersion, playId, clientId, name, description, assets, actions, updatedAt
+        case schemaVersion, playId, clientId, name, description, assets, effects, updatedAt
     }
+    private enum LegacyKeys: String, CodingKey { case actions }  // pre-rename name, read if a server only sends it
 
-    init(playId: String, clientId: String, name: String, assets: [Asset] = [], actions: [Cue] = [], updatedAt: String? = nil) {
+    init(playId: String, clientId: String, name: String, assets: [Asset] = [], effects: [Cue] = [], updatedAt: String? = nil) {
         self.playId = playId
         self.clientId = clientId
         self.name = name
         self.assets = assets
-        self.actions = actions
+        self.effects = effects
         self.updatedAt = updatedAt
     }
 
@@ -125,18 +128,19 @@ struct Play: Codable, Equatable {
         name = try c.decode(String.self, forKey: .name)
         description = try c.decodeIfPresent(String.self, forKey: .description)
         assets = try c.decodeIfPresent([Asset].self, forKey: .assets) ?? []
-        actions = try c.decodeIfPresent([Cue].self, forKey: .actions) ?? []
+        effects = try c.decodeIfPresent([Cue].self, forKey: .effects)
+            ?? decoder.container(keyedBy: LegacyKeys.self).decodeIfPresent([Cue].self, forKey: .actions) ?? []
         updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
     }
 
     /// The same play can be scheduled more than once and plays may reuse asset ids, so the
-    /// asset store keys assets by "playId/assetId"; actions are rewritten to match.
+    /// asset store keys assets by "playId/assetId"; effects are rewritten to match.
     func namespacedAssets() -> [Asset] {
         assets.map { var a = $0; a.assetId = assetKey(a.assetId); return a }
     }
 
-    func namespacedActions() -> [Cue] {
-        actions.map { cue in
+    func namespacedEffects() -> [Cue] {
+        effects.map { cue in
             guard let id = cue.assetId else { return cue }
             var c = cue
             c.params["assetId"] = .string(assetKey(id))
@@ -156,7 +160,7 @@ struct ScheduledPlay: Codable, Equatable {
     /// Changes when the play is edited or the run is moved: the engine must be rebuilt.
     var version: String { "\(play.updatedAt ?? "null")|\(startAtUtc)" }
 
-    func timeline() -> Timeline { Timeline(startAtUtc: startAtUtc, cues: play.namespacedActions()) }
+    func timeline() -> Timeline { Timeline(startAtUtc: startAtUtc, cues: play.namespacedEffects()) }
 }
 
 /// Everything the phone runs for an event: every scheduled play, in start order.
@@ -184,7 +188,32 @@ struct Timeline: Equatable {
     let cues: [Cue]
 }
 
-struct JoinRequest: Codable { let userId: String; var userType: String?; var allowedActionTypes: [String]? = nil }
+struct JoinRequest: Codable {
+    let userId: String
+    var userType: String?
+    var allowedEffectTypes: [String]? = nil
+    // The phone, for the admin's device list (model identifier, never a hardware id).
+    var platform: String? = "ios"
+    var deviceModel: String? = DeviceDescription.model
+    var appVersion: String? = DeviceDescription.appVersion
+}
+
+enum DeviceDescription {
+    /// e.g. "iPhone16,2 · iOS 26.2"
+    static let model: String = {
+        var info = utsname()
+        uname(&info)
+        let machine = withUnsafeBytes(of: &info.machine) { raw in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return "\(machine) · iOS \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion).\(ProcessInfo.processInfo.operatingSystemVersion.minorVersion)"
+    }()
+    /// e.g. "3.0 (2026121706)"
+    static let appVersion: String = {
+        let info = Bundle.main.infoDictionary
+        return "\(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))"
+    }()
+}
 struct EventUser: Codable { let eventId: String; let userId: String; let userType: String }
 struct TimeResponse: Codable { let t1: Int64; let t2: Int64 }
 struct CheckinRequest: Codable { let qrToken: String }

@@ -6,7 +6,7 @@
  *    Program (scheduled plays: add/remove), users by type, live crowd location
  *    and per-zone join links.
  *  - Plays: the reusable play library — create/edit/delete plays (JSON editor
- *    for assets + actions). A play can be scheduled in any number of events.
+ *    for assets + effects). A play can be scheduled in any number of events.
  *  - Clients: teams/clubs/theaters/stadiums that own events and plays.
  *
  * No auth yet (docs/ROADMAP.md Phase 1): anyone who can reach the API can
@@ -162,7 +162,7 @@ function renderEvents() {
   const tbody = $("rows");
   tbody.replaceChildren();
   if (visible.length === 0) {
-    tbody.append(el("tr", {}, el("td", { colspan: "8", class: "empty" }, L(events.length ? "adminNoMatches" : "adminNoEvents"))));
+    tbody.append(el("tr", {}, el("td", { colspan: "9", class: "empty" }, L(events.length ? "adminNoMatches" : "adminNoEvents"))));
   }
   for (const e of visible) {
     tbody.append(
@@ -178,18 +178,161 @@ function renderEvents() {
           { class: "hide-sm" },
           e.playCount
             ? [
-                el("div", {}, L("adminProgramSummary", e.playCount, e.actionCount)),
+                el("div", {}, L("adminProgramSummary", e.playCount, e.effectCount)),
                 e.nextPlayName ? el("div", { class: "sub" }, L("adminNextPlay", e.nextPlayName, fmt(e.nextPlayStartAtUtc))) : null,
               ]
             : el("span", { class: "sub" }, L("adminNoPlays"))
         ),
         el("td", { class: "num" }, e.users),
-        el("td", { class: "num hide-sm" }, e.connectedDevices),
-        el("td", { class: "num hide-sm" }, e.locatedDevices)
+        el("td", { class: "num hide-sm devicesLink", title: L("adminShowDevices"),
+          onclick: (ev) => { ev.stopPropagation(); openDevices(e.eventId, e.name); } }, e.connectedDevices),
+        el("td", { class: "num hide-sm" }, e.locatedDevices),
+        el("td", {}, el("button", { type: "button", class: "btn small qr", title: L("adminShowQr"),
+          onclick: (ev) => { ev.stopPropagation(); linkUserType = ""; openQr(e.name, null, null, e.eventId); },
+          "data-event": e.eventId }, L("adminQr")))
       )
     );
   }
 }
+
+// --- Devices in an event ------------------------------------------------------------
+// Every phone that joined: its CheerApp id, platform/model/app version, live + located
+// state, zone, and (only if the fan signed in) their name and mobile. Refreshes while open.
+
+let devicesEventId = null;
+let devicesTimer = null;
+
+async function openDevices(eventId, eventName) {
+  devicesEventId = eventId;
+  $("devicesTitle").textContent = L("adminDevicesTitle", eventName);
+  $("deviceRows").replaceChildren(el("tr", {}, el("td", { colspan: "6", class: "empty" }, L("loading"))));
+  openModal($("devicesModal"));
+  await loadDevices();
+  clearInterval(devicesTimer);
+  devicesTimer = setInterval(() => {
+    if (!$("devicesModal").classList.contains("open")) return clearInterval(devicesTimer);
+    loadDevices();
+  }, POLL_MS);
+}
+
+const ago = (iso) => {
+  const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  return s < 60 ? L("adminAgoSec", s) : s < 3600 ? L("adminAgoMin", Math.round(s / 60)) : fmt(iso);
+};
+
+async function loadDevices() {
+  let data;
+  try {
+    data = await api.listDevices(devicesEventId);
+  } catch (err) {
+    $("devicesSub").textContent = L("errorPrefix", err.message);
+    return;
+  }
+  const live = data.devices.filter((d) => d.connected).length;
+  $("devicesSub").textContent = L("adminDevicesSummary", data.devices.length, live, data.devices.filter((d) => d.located).length)
+    + (data.unidentifiedConnections ? " · " + L("adminDevicesUnidentified", data.unidentifiedConnections) : "");
+  const tbody = $("deviceRows");
+  tbody.replaceChildren();
+  if (!data.devices.length) tbody.append(el("tr", {}, el("td", { colspan: "6", class: "empty" }, L("adminNoDevices"))));
+  for (const d of data.devices) {
+    const status = d.connected ? ["live", "adminDevLive"] : d.located ? ["located", "adminDevLocated"] : ["", "adminDevAway"];
+    const blocked = d.allowedEffectTypes ? ALL_EFFECT_TYPES.filter((t) => !d.allowedEffectTypes.includes(t)) : [];
+    tbody.append(el("tr", {},
+      el("td", {}, el("span", { class: `dot ${status[0]}` }), L(status[1]),
+        el("div", { class: "sub" }, enumLabel("userType", d.userType))),
+      el("td", {}, d.platform ? L(`platform_${d.platform}`) : "—",
+        d.deviceModel ? el("div", { class: "sub" }, d.deviceModel) : null,
+        d.appVersion ? el("div", { class: "sub" }, L("adminDevApp", d.appVersion)) : null),
+      el("td", {}, el("code", {}, d.userId), " ", copyButton(d.userId, "adminCopyId")),
+      el("td", {}, d.accountId
+        ? [el("div", {}, d.name || el("span", { class: "sub" }, L("adminDevNoName"))), el("div", { class: "sub" }, d.mobile ? `+${d.mobile}` : "")]
+        : el("span", { class: "sub" }, L("adminDevNotSignedIn"))),
+      el("td", {}, d.zoneLabel ?? d.zoneId ?? L("adminSrcNone"),
+        el("div", { class: "sub" }, `${L(`src_${d.source}`)}${d.inVenue === false ? " · " + L("adminDevOutside") : ""}`),
+        blocked.length ? el("div", { class: "sub" }, L("adminDevEffectsOff", blocked.map((t) => L(`perm_${t}`)).join(", "))) : null),
+      el("td", {}, ago(d.lastSeenAt), el("div", { class: "sub" }, L("adminDevJoined", fmt(d.joinedAt))))));
+  }
+}
+
+// --- Join QR codes ---------------------------------------------------------------
+// The server draws the QR (GET /events/{id}/join-qr.svg) of the same web join link the
+// drawer lists, so a phone camera opens the event straight away - no app needed.
+
+let qrState = null; // { eventId, name, zoneLabel, url, svgUrl }
+
+function qrSvgUrl(eventId, qrToken, userType) {
+  const u = new URL(`${API_BASE}/events/${encodeURIComponent(eventId)}/join-qr.svg`);
+  if (qrToken) u.searchParams.set("qr", qrToken);
+  if (userType) u.searchParams.set("userType", userType);
+  u.searchParams.set("v", "2"); // v2 = the /join app link; bump when the QR target changes (edge cache)
+  return u.toString();
+}
+
+function openQr(eventName, zoneLabel, qrToken, eventId = null) {
+  const id = eventId ?? events.find((x) => x.name === eventName)?.eventId;
+  qrState = {
+    eventId: id, name: eventName, zoneLabel,
+    url: joinUrl(id, qrToken),
+    svgUrl: qrSvgUrl(id, qrToken, linkUserType || null),
+  };
+  $("qrTitle").textContent = eventName;
+  $("qrSub").textContent = zoneLabel ? L("adminQrZone", zoneLabel) : L("adminQrWholeVenue");
+  $("qrImg").src = qrState.svgUrl;
+  $("qrImg").alt = L("adminQrAlt", eventName);
+  $("qrLink").textContent = qrState.url;
+  $("qrCopy").textContent = L("adminCopyLink");
+  openModal($("qrModal"));
+}
+
+/** The QR as a PNG (messaging apps don't show SVG), with the event name under it. */
+async function qrPng() {
+  const svg = await fetch(qrState.svgUrl).then((r) => r.text());
+  const img = new Image();
+  img.src = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+  await img.decode();
+  const size = 1024, pad = 64, caption = 120;
+  const canvas = Object.assign(document.createElement("canvas"), { width: size, height: size + caption });
+  const g = canvas.getContext("2d");
+  g.fillStyle = "#fff";
+  g.fillRect(0, 0, canvas.width, canvas.height);
+  g.imageSmoothingEnabled = false;
+  g.drawImage(img, pad, pad, size - 2 * pad, size - 2 * pad);
+  g.fillStyle = "#111";
+  g.textAlign = "center";
+  g.font = "bold 52px system-ui, sans-serif";
+  g.fillText(qrState.name, size / 2, size + 10, size - 2 * pad);
+  g.font = "38px system-ui, sans-serif";
+  g.fillText(qrState.zoneLabel ?? L("adminQrWholeVenue"), size / 2, size + 70, size - 2 * pad);
+  URL.revokeObjectURL(img.src);
+  return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+}
+
+const qrFileName = () => `cheerapp-${qrState.eventId}${qrState.zoneLabel ? "-" + qrState.zoneLabel.replace(/[^A-Za-z0-9]+/g, "-") : ""}.png`;
+
+$("qrCopy").addEventListener("click", async () => {
+  await navigator.clipboard.writeText(qrState.url);
+  $("qrCopy").textContent = L("adminCopied");
+});
+$("qrDownload").addEventListener("click", async () => {
+  const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(await qrPng()), download: qrFileName() });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+});
+$("qrShare").addEventListener("click", async () => {
+  const text = L("adminQrShareText", qrState.name);
+  try {
+    const file = new File([await qrPng()], qrFileName(), { type: "image/png" });
+    if (navigator.canShare?.({ files: [file] })) await navigator.share({ title: qrState.name, text: `${text}\n${qrState.url}`, files: [file] });
+    else if (navigator.share) await navigator.share({ title: qrState.name, text, url: qrState.url });
+    else {
+      await navigator.clipboard.writeText(`${text}\n${qrState.url}`);
+      $("qrShare").textContent = L("adminCopied");
+      setTimeout(() => ($("qrShare").textContent = L("adminShare")), 1500);
+    }
+  } catch (err) {
+    if (err?.name !== "AbortError") showError(L("errorPrefix", err.message));
+  }
+});
 
 for (const btn of document.querySelectorAll("#filters button")) {
   btn.addEventListener("click", () => {
@@ -201,9 +344,10 @@ for (const btn of document.querySelectorAll("#filters button")) {
 
 // --- Event drawer -------------------------------------------------------------------
 
+/** The shared join link: opens the CheerApp app when installed (Universal Links / App
+ * Links on /join), the web fan page otherwise. Same link the QR codes carry. */
 function joinUrl(eventId, qrToken) {
-  const url = new URL("index.html", window.location.href);
-  url.search = "";
+  const url = new URL(`${API_BASE}/join`);
   url.searchParams.set("event", eventId);
   if (qrToken) url.searchParams.set("qr", qrToken);
   if (linkUserType) url.searchParams.set("userType", linkUserType);
@@ -255,18 +399,19 @@ for (const btn of document.querySelectorAll(".modal [data-close]")) {
   btn.addEventListener("click", () => closeModal(btn.closest(".modal")));
 }
 
-function copyButton(text) {
-  const btn = el("button", { type: "button", class: "btn small" }, L("adminCopyLink"));
+function copyButton(text, labelKey = "adminCopyLink") {
+  const btn = el("button", { type: "button", class: "btn small" }, L(labelKey));
   btn.addEventListener("click", async (ev) => {
     ev.stopPropagation();
     await navigator.clipboard.writeText(text);
     btn.textContent = L("adminCopied");
-    setTimeout(() => (btn.textContent = L("adminCopyLink")), 1500);
+    setTimeout(() => (btn.textContent = L(labelKey)), 1500);
   });
   return btn;
 }
 
-function zoneCard(title, sub, url) {
+/** One zone: who is there right now (phones + how they were located) and how to join it. */
+function zoneCard(title, sub, url, eventId, eventName, qrToken, crowd = null) {
   return el(
     "div",
     { class: "zone" },
@@ -275,17 +420,24 @@ function zoneCard(title, sub, url) {
       { class: "row" },
       el("strong", {}, title),
       sub ? el("span", { class: "sub" }, sub) : null,
-      copyButton(url),
-      el("a", { class: "btn small", href: url, target: "_blank", rel: "noopener" }, L("adminOpen"))
+      crowd ? el("span", { class: "num devices", title: L("adminZoneDevices") }, L("adminZonePhones", crowd.count)) : null
     ),
-    el("code", {}, url)
+    crowd?.count ? crowdBar(crowd.count, crowd.bySource, crowd.max) : null,
+    el(
+      "div",
+      { class: "row links" },
+      el("code", {}, url),
+      copyButton(url),
+      qrToken !== undefined ? el("button", { type: "button", class: "btn small", onclick: () => openQr(eventName, qrToken ? title : null, qrToken, eventId) }, L("adminQr")) : null,
+      el("a", { class: "btn small", href: url, target: "_blank", rel: "noopener" }, L("adminOpen"))
+    )
   );
 }
 
 function programNodes(summary) {
   if (!openProgram) return [el("p", { class: "sub" }, L("loading"))];
   const nodes = openProgram.plays.map((sp) => {
-    const dur = Math.max(0, ...sp.play.actions.map((a) => a.offsetMs + a.durationMs));
+    const dur = Math.max(0, ...sp.play.effects.map((a) => a.offsetMs + a.durationMs));
     return el(
       "div",
       { class: "zone" },
@@ -293,7 +445,7 @@ function programNodes(summary) {
         "div",
         { class: "row" },
         el("strong", {}, sp.play.name),
-        el("span", { class: "sub" }, `${fmt(sp.startAtUtc)} · ${secs(dur)} · ${L("adminActionsCount", sp.play.actions.length)}`),
+        el("span", { class: "sub" }, `${fmt(sp.startAtUtc)} · ${secs(dur)} · ${L("adminEffectsCount", sp.play.effects.length)}`),
         el(
           "button",
           {
@@ -316,7 +468,7 @@ function programNodes(summary) {
   if (nodes.length === 0) nodes.push(el("p", { class: "sub" }, L("adminNoPlaysYet")));
 
   // Schedule a play: library select + local start time.
-  const select = el("select", {}, plays.map((p) => el("option", { value: p.playId }, `${p.name} (${L("adminActionsCount", p.actionCount)})`)));
+  const select = el("select", {}, plays.map((p) => el("option", { value: p.playId }, `${p.name} (${L("adminEffectsCount", p.effectCount)})`)));
   const when = el("input", { type: "datetime-local" });
   when.value = toLocalInput(new Date(Date.now() + 10 * 60_000));
   const msg = el("div", { class: "formError" });
@@ -379,14 +531,22 @@ function renderDrawer() {
     USER_TYPES.map((u) => el("option", { value: u }, enumLabel("userType", u)))
   );
   userTypeSelect.value = linkUserType;
+  // Live crowd per zone, merged into the zone's card. Zones with phones first, busiest first.
+  const crowdByZone = Object.fromEntries((openCrowd?.zones ?? []).map((z) => [z.zoneId, z]));
+  const maxDevices = Math.max(1, ...(openCrowd?.zones ?? []).map((z) => z.devices), openCrowd?.unassigned ?? 0);
+  const crowdOf = (zoneId) => openCrowd && { count: crowdByZone[zoneId]?.devices ?? 0, bySource: crowdByZone[zoneId]?.bySource ?? {}, max: maxDevices };
+  const ordered = [...zones].sort((a, b) => (crowdByZone[b.zoneId]?.devices ?? 0) - (crowdByZone[a.zoneId]?.devices ?? 0));
   const zoneNodes = !openEventDetail
     ? [el("p", { class: "sub" }, L("loading"))]
     : [
+        ...crowdSummaryNodes(),
+        placeZoneControls(summary),
         el("label", { class: "field" }, el("span", {}, L("adminLinkUserType")), userTypeSelect),
-        ...zones.slice(0, MAX_ZONE_CARDS).map((z) => zoneCard(z.label, `${z.zoneId} · ${L("adminZoneCheckins", summary.checkinsByZone[z.zoneId] ?? 0)}`, joinUrl(summary.eventId, z.qrToken))),
+        zoneCard(L("adminAllZonesLink"), null, joinUrl(summary.eventId, null), summary.eventId, summary.name, null,
+          openCrowd && { count: openCrowd.unassigned, bySource: { none: openCrowd.unassigned }, max: maxDevices }),
+        ...ordered.slice(0, MAX_ZONE_CARDS).map((z) => zoneCard(z.label, `${z.zoneId} · ${L("adminZoneCheckins", summary.checkinsByZone[z.zoneId] ?? 0)}`, joinUrl(summary.eventId, z.qrToken), summary.eventId, summary.name, z.qrToken, crowdOf(z.zoneId))),
         zones.length === 0 ? el("p", { class: "sub" }, L("adminNoZones")) : null,
         zones.length > MAX_ZONE_CARDS ? el("p", { class: "sub" }, L("adminMoreZones", zones.length - MAX_ZONE_CARDS)) : null,
-        zoneCard(L("adminAllZonesLink"), null, joinUrl(summary.eventId, null)),
       ].filter(Boolean);
 
   const byType = USER_TYPES.map((u) => `${enumLabel("userType", u)}: ${summary.usersByType[u] ?? 0}`).join(" · ");
@@ -410,12 +570,10 @@ function renderDrawer() {
     kv([
       [L("adminColUsers"), String(summary.users)],
       [L("adminUsersByType"), byType],
-      [L("adminLiveDevices"), String(summary.connectedDevices)],
+      [L("adminLiveDevices"), el("a", { href: "#", title: L("adminShowDevices"),
+        onclick: (ev) => { ev.preventDefault(); openDevices(summary.eventId, summary.name); } }, L("adminDevicesLink", summary.connectedDevices))],
     ]),
-    el("h3", {}, L("adminSectionCrowd")),
-    ...crowdNodes(),
     el("h3", {}, L("adminSectionZones")),
-    placeZoneControls(summary),
     ...zoneNodes,
     el("p", { class: "sub", style: "margin-top:18px" }, L("adminCountersNote"))
   );
@@ -431,42 +589,29 @@ const SOURCES = [
 ];
 const SRC_COLOR = { seat: "#ff9f43", beacon: "#b07cff", qr: "#2ee66b", gps: "#4ea1ff", none: "#6b7380" };
 
-function crowdNodes() {
+/** A zone's phones as a bar, split by how each was located (seat / beacon / QR / GPS). */
+function crowdBar(count, bySource, max) {
+  const bar = el("div", { class: "bar", style: `width:${Math.max(4, (count / max) * 100)}%` });
+  for (const [src] of SOURCES) {
+    const n = bySource[src] ?? 0;
+    if (n) bar.append(el("span", { class: `src-${src}`, style: `width:${(n / count) * 100}%`, title: `${src}: ${n}` }));
+  }
+  if (bySource.none) bar.append(el("span", { class: "src-none", style: "width:100%" }));
+  return bar;
+}
+
+/** The crowd as a whole, above the zone cards: totals, the colour key, effect opt-outs, GPS map. */
+function crowdSummaryNodes() {
   const c = openCrowd;
   if (!c) return [el("p", { class: "sub" }, L("loading"))];
   if (c.totalDevices === 0) return [el("p", { class: "sub" }, L("adminCrowdNone"))];
-
-  const max = Math.max(1, ...c.zones.map((z) => z.devices), c.unassigned);
-  const legend = el(
-    "div",
-    { class: "legend" },
-    [...SOURCES, ["none", "adminSrcNone"]].map(([src, key]) =>
-      el("span", {}, el("i", { class: `src-${src}` }), L(key))
-    )
-  );
-  const zoneRow = (title, count, bySource) => {
-    const bar = el("div", { class: "bar", style: `width:${Math.max(4, (count / max) * 100)}%` });
-    for (const [src] of SOURCES) {
-      const n = bySource[src] ?? 0;
-      if (n) bar.append(el("span", { class: `src-${src}`, style: `width:${(n / count) * 100}%`, title: `${src}: ${n}` }));
-    }
-    if (bySource.none) bar.append(el("span", { class: "src-none", style: "width:100%" }));
-    return el(
-      "div",
-      { class: "zone" },
-      el("div", { class: "row" }, el("strong", {}, title), el("span", { class: "num" }, count)),
-      bar
-    );
-  };
-
   return [
     el("p", { class: "sub" }, L("adminCrowdSummary", c.totalDevices, c.unassigned, c.outsideVenue)),
-    legend,
-    ...c.zones.map((z) => zoneRow(z.label, z.devices, z.bySource)),
-    c.unassigned ? zoneRow(L("adminSrcNone"), c.unassigned, { none: c.unassigned }) : null,
-    c.allowByActionType
+    el("div", { class: "legend" },
+      [...SOURCES, ["none", "adminSrcNone"]].map(([src, key]) => el("span", {}, el("i", { class: `src-${src}` }), L(key)))),
+    c.allowByEffectType
       ? el("p", { class: "sub" }, L("adminCrowdAllow"),
-          Object.entries(c.allowByActionType).map(([type, n]) => `${L(`perm_${type}`)} ${n}`).join(" · "))
+          Object.entries(c.allowByEffectType).map(([type, n]) => `${L(`perm_${type}`)} ${n}`).join(" · "))
       : null,
     crowdMap(c),
   ].filter(Boolean);
@@ -539,7 +684,7 @@ function renderPlays() {
         { onclick: () => openPlayModal(p.playId) },
         el("td", {}, el("div", {}, p.name), p.description ? el("div", { class: "sub" }, p.description) : null),
         el("td", { class: "hide-sm" }, clientName(p.clientId)),
-        el("td", {}, String(p.actionCount), " ", p.actionTypes.map((t) => el("span", { class: "chip" }, enumLabel("actionType", t)))),
+        el("td", {}, String(p.effectCount), " ", p.effectTypes.map((t) => el("span", { class: "chip" }, enumLabel("effectType", t)))),
         el("td", { class: "hide-sm num" }, secs(p.durationMs)),
         el("td", {}, p.usedByEvents.length ? p.usedByEvents.map((id) => el("span", { class: "chip" }, eventName(id))) : el("span", { class: "sub" }, "—"))
       )
@@ -549,7 +694,7 @@ function renderPlays() {
 
 const PLAY_TEMPLATE = {
   assets: [],
-  actions: [
+  effects: [
     { id: "paint-red", offsetMs: 0, durationMs: 3000, type: "screen_paint", params: { hex: "#E6002E" }, zones: ["ALL"] },
     { id: "flash", offsetMs: 3000, durationMs: 2000, type: "flash", params: { frequencyHz: 4 }, zones: ["ALL"] },
   ],
@@ -569,7 +714,7 @@ async function openPlayModal(playId = null) {
     form.elements.clientId.value = play.clientId;
     form.elements.name.value = play.name;
     form.elements.description.value = play.description ?? "";
-    form.elements.json.value = JSON.stringify({ assets: play.assets, actions: play.actions }, null, 2);
+    form.elements.json.value = JSON.stringify({ assets: play.assets, effects: play.effects }, null, 2);
   } else {
     form.elements.json.value = JSON.stringify(PLAY_TEMPLATE, null, 2);
   }
@@ -596,7 +741,7 @@ $("playModal").addEventListener("submit", async (ev) => {
     name: form.elements.name.value.trim(),
     description: form.elements.description.value.trim() || null,
     assets: body.assets ?? [],
-    actions: body.actions ?? [],
+    effects: body.effects ?? body.actions ?? [],
   };
   try {
     if (editingPlayId) await api.updatePlay(editingPlayId, play);
@@ -912,7 +1057,7 @@ function placeZoneControls(summary) {
     el("button", { type: "button", class: "btn small", onclick: async () => {
       if (!window.confirm(L("adminZonesReplaceConfirm"))) return;
       try {
-        openEventDetail = await api.zonesFromPlace(summary.eventId, gran.value);
+        openEventDetail = await api.zonesFromPlace(summary.eventId, gran.value, lang);
         await refresh();
       } catch (err) { msg.textContent = L("errorPrefix", err.message); }
     } }, L("adminGenerateZones")), msg);
@@ -1090,7 +1235,7 @@ form.addEventListener("submit", async (ev) => {
   try {
     const created = await api.createEvent(payload);
     // At a place with no zones typed in: one zone per section of its map.
-    if (payload.placeId && !payload.zones.length) await api.zonesFromPlace(created.eventId, "section").catch(() => null);
+    if (payload.placeId && !payload.zones.length) await api.zonesFromPlace(created.eventId, "section", lang).catch(() => null);
     form.classList.remove("open");
     await refresh();
     openDrawer(created.eventId);
@@ -1104,14 +1249,14 @@ form.addEventListener("submit", async (ev) => {
 
 // --- Admins ---------------------------------------------------------------------
 
-const POLICY_ACTION_TYPES = ["screen_paint", "flash", "photo", "video", "audio"];
+const ALL_EFFECT_TYPES = ["screen_paint", "flash", "photo", "video", "audio"];
 
 async function loadPolicies() {
   $("policiesError").textContent = "";
   try {
     const policies = await api.listEventTypePolicies();
     $("policyHead").replaceChildren(
-      el("tr", {}, el("th", {}, L("adminColType")), ...POLICY_ACTION_TYPES.map((type) => el("th", {}, L(`perm_${type}`))))
+      el("tr", {}, el("th", {}, L("adminColType")), ...ALL_EFFECT_TYPES.map((type) => el("th", {}, L(`perm_${type}`))))
     );
     $("policyRows").replaceChildren(
       ...policies.map((p) =>
@@ -1119,13 +1264,13 @@ async function loadPolicies() {
           "tr",
           {},
           el("td", {}, L(`eventType_${p.eventType}`)),
-          ...POLICY_ACTION_TYPES.map((type) => {
+          ...ALL_EFFECT_TYPES.map((type) => {
             const box = el("input", { type: "checkbox" });
-            box.checked = p.allowedActionTypes.includes(type);
+            box.checked = p.allowedEffectTypes.includes(type);
             box.addEventListener("change", async () => {
-              const next = POLICY_ACTION_TYPES.filter((t) => (t === type ? box.checked : p.allowedActionTypes.includes(t)));
+              const next = ALL_EFFECT_TYPES.filter((t) => (t === type ? box.checked : p.allowedEffectTypes.includes(t)));
               try {
-                p.allowedActionTypes = (await api.saveEventTypePolicy(p.eventType, next)).allowedActionTypes;
+                p.allowedEffectTypes = (await api.saveEventTypePolicy(p.eventType, next)).allowedEffectTypes;
               } catch (err) {
                 box.checked = !box.checked;
                 $("policiesError").textContent = err.message;

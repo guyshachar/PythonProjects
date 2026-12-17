@@ -48,8 +48,16 @@ def _section_range(sec: Section) -> SeatRange:
     return SeatRange(section=sec.sectionId, gate=sec.gate)
 
 
-def zones_from_layout(place: Place, granularity: ZoneGranularity) -> list[Zone]:
+# Words in generated zone names, in the admin's language (names are stored as written).
+LABEL_WORDS = {
+    "en": {"section": "Section", "row": "row", "seat": "seat"},
+    "he": {"section": "גוש", "row": "שורה", "seat": "כסא"},
+}
+
+
+def zones_from_layout(place: Place, granularity: ZoneGranularity, lang: str = "en") -> list[Zone]:
     """Zones that match fans' seat entries (section / row / seat as on the ticket)."""
+    w = LABEL_WORDS.get(lang, LABEL_WORDS["en"])
     zones: list[Zone] = []
     for stand in place.layout.stands:
         if granularity == "stand":
@@ -57,20 +65,20 @@ def zones_from_layout(place: Place, granularity: ZoneGranularity) -> list[Zone]:
                 zones.append(Zone(zoneId=stand.standId, label=stand.name, seats=[_section_range(s) for s in stand.sections]))
             continue
         for sec in stand.sections:
-            name = sec.name or f"Section {sec.sectionId}"
+            name = sec.name or f"{w['section']} {sec.sectionId}"
             if granularity == "section":
                 zones.append(Zone(zoneId=sec.sectionId, label=f"{stand.name} · {name}", seats=[_section_range(sec)]))
                 continue
             for row in sec.rows:
                 if granularity == "row":
                     zones.append(Zone(
-                        zoneId=f"{sec.sectionId}-r{row.row}", label=f"{name} · row {row.row}",
+                        zoneId=f"{sec.sectionId}-r{row.row}", label=f"{name} · {w['row']} {row.row}",
                         seats=[SeatRange(section=sec.sectionId, gate=sec.gate, rowFrom=row.row, rowTo=row.row)]))
                     continue
                 for i in range(row.seats):
                     seat = _seat_label(row, i)
                     zones.append(Zone(
-                        zoneId=f"{sec.sectionId}-r{row.row}-s{seat}", label=f"{name} · row {row.row} · seat {seat}",
+                        zoneId=f"{sec.sectionId}-r{row.row}-s{seat}", label=f"{name} · {w['row']} {row.row} · {w['seat']} {seat}",
                         seats=[SeatRange(section=sec.sectionId, gate=sec.gate, rowFrom=row.row, rowTo=row.row,
                                          seatFrom=seat, seatTo=seat)]))
     if granularity == "seat" and len(zones) > MAX_SEAT_ZONES:

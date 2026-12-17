@@ -1,6 +1,8 @@
 package com.refereex.cheerapp.model
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.double
@@ -12,7 +14,7 @@ import kotlinx.serialization.json.jsonPrimitive
 // parsed where used.
 //
 // Data model: a Client (team/club/theater/stadium) owns Events and a library of Plays. A Play is
-// a reusable, undated list of actions (flash, screen_paint, photo, audio, video). An Event
+// a reusable, undated list of effects (flash, screen_paint, photo, audio, video). An Event
 // schedules any number of plays, each run with its own start time - the event's Program - and
 // has Users (fans/supporters/public_crowd).
 
@@ -43,6 +45,8 @@ data class Cue(
     val type: String,
     val params: JsonObject,
     val zones: List<String>,
+    /** Optional text shown on the fan's screen while the effect runs. */
+    val hint: String? = null,
 ) {
     val assetId: String? get() = params["assetId"]?.jsonPrimitive?.content
     val hex: String? get() = params["hex"]?.jsonPrimitive?.content
@@ -58,16 +62,18 @@ data class Play(
     val name: String,
     val description: String? = null,
     val assets: List<Asset> = emptyList(),
-    val actions: List<Cue> = emptyList(),
+    // "actions" is the pre-rename name, still read if a server only sends it.
+    @OptIn(ExperimentalSerializationApi::class) @JsonNames("actions")
+    val effects: List<Cue> = emptyList(),
     val updatedAt: String? = null,
 ) {
     /**
      * The same play can be scheduled more than once, and different plays may reuse asset ids,
-     * so the asset store keys assets by "playId/assetId"; actions are rewritten to match.
+     * so the asset store keys assets by "playId/assetId"; effects are rewritten to match.
      */
     fun namespacedAssets(): List<Asset> = assets.map { it.copy(assetId = assetKey(it.assetId)) }
 
-    fun namespacedActions(): List<Cue> = actions.map { a ->
+    fun namespacedEffects(): List<Cue> = effects.map { a ->
         val id = a.assetId ?: return@map a
         a.copy(params = JsonObject(a.params + ("assetId" to JsonPrimitive(assetKey(id)))))
     }
@@ -81,7 +87,7 @@ data class ScheduledPlay(val scheduleId: String, val startAtUtc: String, val pla
     /** Changes when the play is edited or the run is moved: the engine must be rebuilt. */
     val version: String get() = "${play.updatedAt}|$startAtUtc"
 
-    fun timeline() = Timeline(startAtUtc, play.namespacedActions())
+    fun timeline() = Timeline(startAtUtc, play.namespacedEffects())
 }
 
 /** Everything the phone runs for an event: every scheduled play, in start order. */
@@ -92,7 +98,22 @@ data class Program(val eventId: String, val plays: List<ScheduledPlay> = emptyLi
 data class Timeline(val startAtUtc: String, val cues: List<Cue>)
 
 @Serializable
-data class JoinRequest(val userId: String, val userType: String? = null, val allowedActionTypes: List<String>? = null)
+data class JoinRequest(
+    val userId: String,
+    val userType: String? = null,
+    val allowedEffectTypes: List<String>? = null,
+    // The phone, for the admin's device list (model name, never a hardware id).
+    val platform: String? = "android",
+    val deviceModel: String? = DeviceDescription.model,
+    val appVersion: String? = DeviceDescription.appVersion,
+)
+
+object DeviceDescription {
+    /** e.g. "Google Pixel 10 Pro · Android 16" */
+    val model: String = "${android.os.Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${android.os.Build.MODEL} · Android ${android.os.Build.VERSION.RELEASE}"
+    /** e.g. "3.0 (1)"; set by MainActivity from the installed package. */
+    var appVersion: String? = null
+}
 
 @Serializable
 data class EventUser(val eventId: String, val userId: String, val userType: String)

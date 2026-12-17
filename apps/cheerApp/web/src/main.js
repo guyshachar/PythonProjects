@@ -1,4 +1,4 @@
-import { ACTION_TYPES, allowedActionTypes, setActionAllowed } from "./actionPermissions.js?v=dev";
+import { EFFECT_TYPES, allowedEffectTypes, setEffectAllowed } from "./effectPermissions.js?v=dev";
 import { ApiClient } from "./apiClient.js?v=dev";
 import { TimeSync } from "./timeSync.js?v=dev";
 import { ProgramRunner } from "./programRunner.js?v=dev";
@@ -69,6 +69,44 @@ function initLangSwitch(currentLang) {
     });
   }
 }
+
+// --- "Get the app" ------------------------------------------------------------
+// A join link / QR (https://<host>/join?...) opens the installed app directly (Universal
+// Links / App Links). Landing here on a phone means it isn't installed - or the link was
+// opened inside another app's browser - so offer to install or open the app, or carry on.
+const TESTFLIGHT_URL = "https://testflight.apple.com/join/WCxP6Ii3";
+const ANDROID_PACKAGE = "com.refereex.cheerapp";
+
+function showGetApp() {
+  const ua = navigator.userAgent;
+  const ios = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const android = /Android/.test(ua);
+  if (!(ios || android) || !window.location.search.includes("event=") || sessionStorage.getItem("cheerapp:getAppDismissed")) return;
+  const query = window.location.search.slice(1);
+  const box = document.getElementById("getApp");
+  document.getElementById("getAppTitle").textContent = t(lang, "getAppTitle");
+  document.getElementById("getAppText").textContent = t(lang, ios ? "getAppTextIos" : "getAppTextAndroid");
+  const install = document.getElementById("getAppInstall");
+  const open = document.getElementById("getAppOpen");
+  if (ios) {
+    install.href = TESTFLIGHT_URL;
+    install.textContent = t(lang, "getAppInstallIos");
+    open.href = `cheerapp://join?${query}`;
+  } else {
+    install.hidden = true; // not on Google Play yet
+    // Chrome's intent link: opens the app if installed, else stays on this page.
+    open.href = `intent://join?${query}#Intent;scheme=cheerapp;package=${ANDROID_PACKAGE};S.browser_fallback_url=${encodeURIComponent(window.location.href)};end`;
+  }
+  open.textContent = t(lang, "getAppOpen");
+  const dismiss = document.getElementById("getAppDismiss");
+  dismiss.textContent = t(lang, "getAppContinue");
+  dismiss.addEventListener("click", () => {
+    sessionStorage.setItem("cheerapp:getAppDismissed", "1");
+    box.hidden = true;
+  });
+  box.hidden = false;
+}
+showGetApp();
 
 function getParams() {
   const params = new URLSearchParams(window.location.search);
@@ -197,8 +235,8 @@ function handleLiveMessage(raw) {
   onPushed();
 }
 
-function keepPresence(eventId) {
-  const wsUrl = `${API_BASE.replace(/^http/, "ws")}/events/${encodeURIComponent(eventId)}/live?role=fan`;
+function keepPresence(eventId, userId) {
+  const wsUrl = `${API_BASE.replace(/^http/, "ws")}/events/${encodeURIComponent(eventId)}/live?role=fan&userId=${encodeURIComponent(userId)}`;
   let ws = null;
   let closed = false;
   const connect = () => {
@@ -256,9 +294,13 @@ async function main() {
   // Register as a participant (anonymous per-event id). Best-effort: the show
   // doesn't depend on it, and location reports would create the user anyway.
   api.joinEvent(eventId, userIdFor(eventId), ["fans", "supporters", "public_crowd"].includes(userType) ? userType : null,
-    allowedActionTypes()).catch(() => {});
-  setupEffects(lang, () => api.joinEvent(eventId, userIdFor(eventId), null, allowedActionTypes()).catch(() => {}));
-  const stopPresence = keepPresence(eventId);
+    allowedEffectTypes()).catch(() => {});
+  setupEffects(lang, () => api.joinEvent(eventId, userIdFor(eventId), null, allowedEffectTypes()).catch(() => {}));
+  const stopPresence = keepPresence(eventId, userIdFor(eventId));
+  // Closing the page = leaving: the admin's counts drop at once.
+  window.addEventListener("pagehide", () => {
+    fetch(`${API_BASE}/events/${encodeURIComponent(eventId)}/users/${encodeURIComponent(userIdFor(eventId))}`, { method: "DELETE", keepalive: true }).catch(() => {});
+  });
   const timeSync = new TimeSync(`${API_BASE}/time`);
   const timeSyncStarted = timeSync.start();
 
@@ -383,11 +425,11 @@ function setupEffects(lang, onChange) {
   document.getElementById("effectsFooter").textContent = t(lang, "permFooter");
   document.getElementById("effectsClose").textContent = t(lang, "seatClose");
   const list = document.getElementById("effectsList");
-  const allowed = new Set(allowedActionTypes());
-  list.replaceChildren(...ACTION_TYPES.map((type) => {
+  const allowed = new Set(allowedEffectTypes());
+  list.replaceChildren(...EFFECT_TYPES.map((type) => {
     const label = document.createElement("label");
     const box = Object.assign(document.createElement("input"), { type: "checkbox", checked: allowed.has(type) });
-    box.addEventListener("change", () => { setActionAllowed(type, box.checked); onChange(); });
+    box.addEventListener("change", () => { setEffectAllowed(type, box.checked); onChange(); });
     label.append(box, " ", t(lang, `perm_${type}`));
     return label;
   }));

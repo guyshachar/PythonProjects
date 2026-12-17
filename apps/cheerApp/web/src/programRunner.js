@@ -12,8 +12,8 @@
  * pre-fetched and an engine started; runs no longer in the program are stopped.
  * So plays scheduled after a fan joined are picked up without a reload.
  */
-import { gate } from "./actionPermissions.js?v=dev";
-import { CueEngine, colorRenderer, flashRenderer, imageRenderer, mediaRenderer, videoRenderer } from "./cueEngine.js?v=dev";
+import { gate } from "./effectPermissions.js?v=dev";
+import { withHints, CueEngine, colorRenderer, flashRenderer, imageRenderer, mediaRenderer, videoRenderer } from "./cueEngine.js?v=dev";
 
 const assetKey = (playId, assetId) => `${playId}/${assetId}`;
 
@@ -86,7 +86,7 @@ export class ProgramRunner {
     let anyStarted = false;
     for (const sp of this.program) {
       const start = Date.parse(sp.startAtUtc);
-      const end = start + Math.max(0, ...sp.play.actions.map((a) => a.offsetMs + a.durationMs));
+      const end = start + Math.max(0, ...sp.play.effects.map((a) => a.offsetMs + a.durationMs));
       if (nowMs >= start && nowMs <= end) return { state: "live", name: sp.play.name };
       if (nowMs > end) anyStarted = true;
       if (start > nowMs && (!next || start < Date.parse(next.startAtUtc))) next = sp;
@@ -106,15 +106,15 @@ export class ProgramRunner {
     const { playId } = sp.play;
     const entry = (assetId) => this.assetStore.get(assetKey(playId, assetId));
     const mediaElFor = (assetId) => entry(assetId)?.mediaEl;
-    return new CueEngine({ startAtUtc: sp.startAtUtc, cues: sp.play.actions }, this.timeSync, {
+    return new CueEngine({ startAtUtc: sp.startAtUtc, cues: sp.play.effects }, this.timeSync, {
       zoneId: this.zoneOf,
-      renderers: gate({
+      renderers: gate(withHints({
         flash: flashRenderer(this.stage),
         screen_paint: colorRenderer(this.stage),
         photo: imageRenderer(this.stage, (assetId) => entry(assetId)?.objectUrl),
         video: videoRenderer(mediaElFor),
         audio: mediaRenderer(mediaElFor),
-      }),
+      })),
       onVisibilityChange: this.onVisibilityChange,
     });
   }

@@ -96,7 +96,19 @@ final class ProgramTests: XCTestCase {
         let api = ApiClient(baseUrl: "http://192.168.1.5:5100/")
         XCTAssertEqual(api.resolveAssetUrl("http://localhost:5100/assets/p.png")?.absoluteString, "http://192.168.1.5:5100/assets/p.png")
         XCTAssertEqual(api.resolveAssetUrl("https://cdn.example/x.mp4")?.absoluteString, "https://cdn.example/x.mp4")
-        XCTAssertEqual(api.presenceURL("e 1")?.absoluteString, "ws://192.168.1.5:5100/events/e%201/live?role=fan")
+        XCTAssertEqual(api.presenceURL("e 1", userId: nil)?.absoluteString, "ws://192.168.1.5:5100/events/e%201/live?role=fan")
+        XCTAssertEqual(api.presenceURL("e 1", userId: "ios_ab12")?.absoluteString,
+                       "ws://192.168.1.5:5100/events/e%201/live?role=fan&userId=ios_ab12")
+    }
+
+    func testPlayReadsEffectsWithHintsAndOldActionsName() throws {
+        let effect = ##"{"id":"w","offsetMs":0,"durationMs":3000,"type":"screen_paint","params":{"hex":"#00FF00"},"zones":["ALL"],"hint":"Raise your phone!"}"##
+        let new = try JSONDecoder().decode(Play.self, from: Data(("{\"playId\":\"p\",\"clientId\":\"c\",\"name\":\"N\",\"effects\":[" + effect + "]}").utf8))
+        XCTAssertEqual(new.effects.first?.hint, "Raise your phone!")
+        let old = try JSONDecoder().decode(Play.self, from: Data(("{\"playId\":\"p\",\"clientId\":\"c\",\"name\":\"N\",\"actions\":[" + effect + "]}").utf8))
+        XCTAssertEqual(old.effects.count, 1)
+        let roundTrip = try JSONDecoder().decode(Play.self, from: JSONEncoder().encode(new))
+        XCTAssertEqual(roundTrip, new)
     }
 
     func testHexColor() {
