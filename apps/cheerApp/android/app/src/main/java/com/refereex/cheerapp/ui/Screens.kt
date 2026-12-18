@@ -45,6 +45,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.foundation.horizontalScroll
+import com.refereex.cheerapp.model.CatalogPlay
+import com.refereex.cheerapp.net.ApiClient
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.graphics.Color
@@ -186,6 +188,13 @@ fun JoinScreen(vm: ShowViewModel) {
             Text(it, color = Color(0xFFFF6B6B))
         }
 
+        Spacer(Modifier.height(16.dp))
+        var showCatalog by rememberSaveable { mutableStateOf(false) }
+        OutlinedButton(onClick = { showCatalog = true }, modifier = Modifier.fillMaxWidth().height(50.dp)) {
+            Text(stringResource(R.string.play_on_phone))
+        }
+        if (showCatalog) PlayCatalogDialog(vm.serverUrl, onPick = { showCatalog = false; vm.playSolo(it) }) { showCatalog = false }
+
         Spacer(Modifier.height(32.dp))
         var showPerms by rememberSaveable { mutableStateOf(false) }
         TextButton(onClick = { showPerms = true }) { Text(stringResource(R.string.perm_title), color = Color(0xFF8B95A3)) }
@@ -273,6 +282,12 @@ fun ShowScreen(vm: ShowViewModel) {
             )
         }
 
+        if (vm.isSolo && vm.phase is Phase.Ended) {
+            Button(
+                onClick = vm::playAgain,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 60.dp),
+            ) { Text(stringResource(R.string.solo_again), fontSize = 18.sp) }
+        }
         Column(
             Modifier
                 .fillMaxWidth()
@@ -281,7 +296,7 @@ fun ShowScreen(vm: ShowViewModel) {
                 .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 6.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(statusText(vm.phase), color = Accent, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                Text(if (vm.isSolo) soloStatusText(vm.phase) else statusText(vm.phase), color = Accent, fontSize = 14.sp, modifier = Modifier.weight(1f))
                 LanguageSwitch(tint = Accent)
             }
             vm.location?.let { loc ->
@@ -302,7 +317,7 @@ fun ShowScreen(vm: ShowViewModel) {
             if (vm.qrNotRecognized) Text(stringResource(R.string.qr_not_recognized), color = Color(0xFFFFC857), fontSize = 13.sp)
             if (vm.backgroundedWarning) Text(stringResource(R.string.backgrounded_warning), color = Color(0xFFFFC857), fontSize = 13.sp)
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(onClick = { showSeatDialog = true }) {
+                if (!vm.isSolo) TextButton(onClick = { showSeatDialog = true }) {
                     val s = vm.seat
                     Text(
                         if (s != null) stringResource(R.string.seat_button_set, s.section, s.row, s.seat) else stringResource(R.string.seat_button),
@@ -327,6 +342,46 @@ fun ShowScreen(vm: ShowViewModel) {
             }
         }
     }
+}
+
+@Composable
+private fun soloStatusText(phase: Phase): String = when (phase) {
+    is Phase.Countdown -> stringResource(R.string.solo_starts_in, phase.playName, phase.seconds)
+    is Phase.Live -> stringResource(R.string.solo_live, phase.playName)
+    is Phase.Ended -> stringResource(R.string.solo_ended)
+    is Phase.Downloading -> stringResource(R.string.solo_downloading, phase.done, phase.total)
+    else -> statusText(phase)
+}
+
+/** Plays anyone may run on their own phone: tap one and it plays here, now. */
+@Composable
+fun PlayCatalogDialog(serverUrl: String, onPick: (String) -> Unit, onClose: () -> Unit) {
+    var plays by remember { mutableStateOf<List<CatalogPlay>?>(null) }
+    var failed by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(serverUrl) {
+        runCatching { ApiClient(serverUrl).catalogPlays() }.onSuccess { plays = it }.onFailure { failed = it.message ?: "error" }
+    }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(stringResource(R.string.play_on_phone)) },
+        text = {
+            val list = plays
+            when {
+                failed != null -> Text(failed!!)
+                list == null -> CircularProgressIndicator()
+                list.isEmpty() -> Text(stringResource(R.string.catalog_empty))
+                else -> Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    list.forEach { p ->
+                        OutlinedButton(onClick = { onPick(p.playId) }, modifier = Modifier.fillMaxWidth()) {
+                            Text("▶ " + p.name, modifier = Modifier.weight(1f))
+                            Text(stringResource(R.string.catalog_length, maxOf(1L, Math.round(p.durationMs / 1000.0))), color = Color.Gray, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.seat_close)) } },
+    )
 }
 
 @Composable

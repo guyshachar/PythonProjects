@@ -82,4 +82,12 @@
     <string name="muted_button">🔇 Muted</string>
     <string name="screen_button">💡 Screen</string>
     <string name="screen_off_button">⬛ Screen off</string>
+    <string name="play_on_phone">▶ Play a show on this phone</string>
+    <string name="catalog_length">%1$d s</string>
+    <string name="catalog_empty">No shows to play yet.</string>
+    <string name="solo_starts_in">“%1$s” starts in %2$ds…</string>
+    <string name="solo_live">Playing “%1$s” on this phone.</string>
+    <string name="solo_ended">Finished.</string>
+    <string name="solo_downloading">Downloading media %1$d/%2$d…</string>
+    <string name="solo_again">▶ Play again</string>
 </resources>

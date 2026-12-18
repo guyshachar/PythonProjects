@@ -82,4 +82,12 @@
     <string name="muted_button">🔇 מושתק</string>
     <string name="screen_button">💡 מסך</string>
     <string name="screen_off_button">⬛ מסך כבוי</string>
+    <string name="play_on_phone">▶ הפעלת מופע בטלפון הזה</string>
+    <string name="catalog_length">%1$d שנ׳</string>
+    <string name="catalog_empty">אין עדיין מופעים להפעלה.</string>
+    <string name="solo_starts_in">״%1$s״ מתחיל בעוד %2$d שניות…</string>
+    <string name="solo_live">״%1$s״ פועל בטלפון הזה.</string>
+    <string name="solo_ended">הסתיים.</string>
+    <string name="solo_downloading">מוריד מדיה %1$d/%2$d…</string>
+    <string name="solo_again">▶ הפעלה חוזרת</string>
 </resources>

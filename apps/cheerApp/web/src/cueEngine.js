@@ -128,7 +128,8 @@ export class CueEngine {
 
   _fire(cue) {
     const zone = this._zoneOf();
-    if (!cue.zones.includes("ALL") && !cue.zones.includes(zone)) return; // not in scope for this fan's current zone
+    // "*" = playing on this phone alone: every effect, whatever seats it's for.
+    if (zone !== "*" && !cue.zones.includes("ALL") && !cue.zones.includes(zone)) return; // not in scope for this fan's current zone
     const renderer = this.renderers[cue.type];
     if (!renderer) {
       console.warn(`CueEngine: no renderer registered for cue type "${cue.type}"`, cue);

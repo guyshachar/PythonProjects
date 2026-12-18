@@ -132,12 +132,60 @@ final class ShowViewModel: ObservableObject {
 
     func retry() { if let t = target { join(t) } }
 
+    /// Playing a catalog play on this phone alone (no event).
+    var isSolo: Bool { target?.soloPlayId != nil }
+    private var soloAgain: (() -> Void)?
+    func playAgain() { soloAgain?() }
+
+    func playSolo(_ playId: String) { join(JoinTarget(eventId: "solo", soloPlayId: playId)) }
+
+    private func runSolo(playId: String) async throws {
+        let api = ApiClient(baseUrl: serverUrl)
+        let play = try await api.catalogPlay(playId)
+        phase = .syncing(eventName: play.name)
+        guard let timeURL = api.timeURL else { throw ApiError(message: "Bad server URL", status: 0) }
+        let sync = TimeSync(url: timeURL)
+        timeSync = sync
+        try await sync.start()
+        zoneId = "*"
+        let store = AssetStore(session: api.session, resolveUrl: api.resolveAssetUrl)
+        assets = store
+        try await store.preload(play.namespacedAssets()) { [weak self] done, total in
+            self?.phase = .downloading(zoneId: "*", done: done, total: total)
+        }
+        let r = Renderers(stage: stage, assets: store)
+        permissions.onMuteChange = { [weak store] on in store?.setMuted(on) }
+        renderers = r
+        var runNo = 0
+        var program = Program(eventId: "solo", plays: [])
+        let start = { [weak self] in
+            guard let self else { return }
+            self.engines.values.forEach { $0.engine.stop() }
+            self.engines.removeAll()
+            self.stage.clear()
+            runNo += 1
+            let sp = ScheduledPlay(scheduleId: "solo-\(runNo)", startAtUtc: ISOTime.string(epochMs: sync.serverNow() + 3000), play: play)
+            program = Program(eventId: "solo", plays: [sp])
+            let engine = CueEngine(timeline: sp.timeline(), zoneId: { "*" }, serverNow: sync.serverNow,
+                                   renderers: Self.gated(Self.hinted(r.all(), on: self.stage), by: self.permissions))
+            self.engines[sp.scheduleId] = (sp.version, engine)
+            engine.start()
+        }
+        soloAgain = start
+        start()
+        while !Task.isCancelled {
+            phase = programPhase(program, now: sync.serverNow())
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+    }
+
     func leave() {
         if let t = target, let userId = joinedUserId {
             let api = self.api
             Task.detached { await api.leaveEvent(t.eventId, userId: userId) }
         }
         joinedUserId = nil
+        soloAgain = nil
         pushedRuns.removeAll()
         onPushed = nil
         if let t = target { ShowReminders.shared.cancel(eventId: t.eventId) }
@@ -191,6 +239,7 @@ final class ShowViewModel: ObservableObject {
     }
 
     private func run(_ t: JoinTarget) async throws {
+        if let playId = t.soloPlayId { return try await runSolo(playId: playId) }
         let api = ApiClient(baseUrl: serverUrl)
         let event = try await api.getEvent(t.eventId)
         phase = .syncing(eventName: event.name)

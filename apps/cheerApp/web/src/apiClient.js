@@ -109,6 +109,15 @@ export class ApiClient {
     return this._get(`/events/${encodeURIComponent(eventId)}/crowd`);
   }
 
+  /** Plays anyone may run on their own phone. */
+  async catalogPlays() {
+    return this._get("/catalog/plays");
+  }
+
+  async catalogPlay(playId) {
+    return this._get(`/catalog/plays/${encodeURIComponent(playId)}`);
+  }
+
   async getEvent(eventId) {
     return this._get(`/events/${encodeURIComponent(eventId)}`);
   }
@@ -214,6 +223,11 @@ export class ApiClient {
   }
 
   /** Run a play now: starts in leadSeconds; connected phones are told at once. */
+  /** Run a play without an event: its standing quick-show event (made on first use); leadSeconds null = just get the link. */
+  async quickShow(playId, leadSeconds = null) {
+    return this._post(`/plays/${encodeURIComponent(playId)}/quick-show`, { leadSeconds });
+  }
+
   async runNow(eventId, playId, leadSeconds = 10) {
     return this._post(`/events/${encodeURIComponent(eventId)}/run-now`, { playId, leadSeconds });
   }

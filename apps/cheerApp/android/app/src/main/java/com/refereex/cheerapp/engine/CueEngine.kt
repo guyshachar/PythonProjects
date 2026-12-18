@@ -30,13 +30,14 @@ object CueScheduling {
     fun plan(show: Timeline, zoneId: String): List<PlannedCue> {
         val startAtMs = Instant.parse(show.startAtUtc).toEpochMilli().toDouble()
         return show.cues
-            .filter { "ALL" in it.zones || zoneId in it.zones }
+            .filter { zoneId == "*" || "ALL" in it.zones || zoneId in it.zones }
             .map { PlannedCue(it, startAtMs + it.offsetMs) }
             .sortedBy { it.targetServerMs }
     }
 
     /** Is [cue] for a fan currently in [zoneId]? Checked at fire time (zones can change mid-show). */
-    fun inScope(cue: Cue, zoneId: String) = "ALL" in cue.zones || zoneId in cue.zones
+    /** zoneId "*" = playing on this phone alone: every effect, whatever seats it's for. */
+    fun inScope(cue: Cue, zoneId: String) = zoneId == "*" || "ALL" in cue.zones || zoneId in cue.zones
 
     /** Every cue, sorted by fire time; zone scope is applied at fire time via [inScope]. */
     fun planAll(show: Timeline): List<PlannedCue> {

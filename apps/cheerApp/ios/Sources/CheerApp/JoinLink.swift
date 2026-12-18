@@ -6,6 +6,8 @@ struct JoinTarget: Equatable {
     var seat: SeatReport?
     /// fans / supporters / public_crowd from the link; nil -> the event's default.
     var userType: String?
+    /// Set = play this catalog play on this phone alone (no event); eventId is then unused.
+    var soloPlayId: String? = nil
 }
 
 let userTypes: Set<String> = ["fans", "supporters", "public_crowd"]
@@ -15,7 +17,8 @@ let userTypes: Set<String> = ["fans", "supporters", "public_crowd"]
 ///  - the app link: cheerapp://join?event=<id>&qr=<token>
 ///  - a seat link/QR: ...?event=<id>&gate=<g>&section=<s>&row=<r>&seat=<n>
 ///  - any of these with &userType=fans|supporters|public_crowd (unknown values are ignored)
-/// Returns nil for anything without an event id.
+///  - a play link: ...?play=<id> or cheerapp://play?id=<id> -> play it on this phone alone
+/// Returns nil for anything without an event or play id.
 enum JoinLink {
     static func parse(_ raw: String) -> JoinTarget? {
         guard let q = raw.firstIndex(of: "?") else { return nil }
@@ -32,6 +35,10 @@ enum JoinLink {
         func value(_ k: String) -> String? {
             guard let v = params[k]?.trimmingCharacters(in: .whitespaces), !v.isEmpty else { return nil }
             return v
+        }
+        // A play link (web ?play=<id>, app cheerapp://play?id=<id>): play it on this phone alone.
+        if value("event") == nil, let play = value("play") ?? (raw.lowercased().hasPrefix("cheerapp://play") ? value("id") : nil) {
+            return JoinTarget(eventId: "solo", soloPlayId: play)
         }
         guard let event = value("event") else { return nil }
         var seat: SeatReport?

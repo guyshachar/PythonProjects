@@ -13,7 +13,8 @@ enum CueScheduling {
     static let spinWindowMs = 3.0      // final stretch is spun, not slept: sleep overshoots by ms
 
     /// Is the cue for a fan currently in zoneId? Checked at fire time (zones can change mid-show).
-    static func inScope(_ cue: Cue, zoneId: String) -> Bool { cue.zones.contains("ALL") || cue.zones.contains(zoneId) }
+    /// zoneId "*" = playing on this phone alone: every effect, whatever seats it's for.
+    static func inScope(_ cue: Cue, zoneId: String) -> Bool { zoneId == "*" || cue.zones.contains("ALL") || cue.zones.contains(zoneId) }
 
     /// Every cue, sorted by fire time; zone scope is applied at fire time via inScope.
     static func planAll(_ t: Timeline) -> [PlannedCue] {

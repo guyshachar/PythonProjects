@@ -30,6 +30,8 @@ from app.auth import CurrentUser, optional_user, require_admin
 from app import repository as repo
 from app.db import engine, get_session
 from app.models import (
+    QuickShowRequest,
+    QuickShowResult,
     DeviceInfo,
     DeviceList,
     UserType,
@@ -262,6 +264,33 @@ async def create_play(play: Play, session: AsyncSession = Depends(get_session)) 
         return await repo.put_play(session, play)
     except repo.AlreadyExists:
         raise HTTPException(status_code=409, detail=f"play {play.playId!r} already exists")
+
+
+# --- Play catalog: plays anyone can run on their own phone ------------------------------------
+# Only plays scheduled in some event (quick shows included): those are already public through
+# the event's program, so listing them exposes nothing new. A draft play stays private.
+@app.get("/catalog/plays", response_model=list[PlaySummary])
+async def catalog_plays(session: AsyncSession = Depends(get_session)) -> list[PlaySummary]:
+    used = await _catalog_usage(session)
+    return sorted((_play_summary(p, used[p.playId]) for p in await repo.list_plays(session) if p.playId in used),
+                  key=lambda s: s.name.lower())
+
+
+async def _catalog_usage(session: AsyncSession) -> dict[str, list[str]]:
+    """playId -> events scheduling it; a play whose quick show was made (shared) counts too."""
+    used = await repo.events_using_plays(session)
+    for event, _ in await repo.list_events(session):
+        if event.eventId.startswith(QUICK_SHOW_PREFIX):
+            used.setdefault(event.eventId[len(QUICK_SHOW_PREFIX):], []).append(event.eventId)
+    return used
+
+
+@app.get("/catalog/plays/{play_id}", response_model=Play)
+async def catalog_play(play_id: str, session: AsyncSession = Depends(get_session)) -> Play:
+    play = await repo.get_play(session, play_id)
+    if not play or play_id not in await _catalog_usage(session):
+        raise HTTPException(status_code=404, detail="play not found")
+    return play
 
 
 @app.get("/plays", response_model=list[PlaySummary], dependencies=[Depends(require_admin)])
@@ -676,6 +705,62 @@ async def schedule_play(event_id: str, body: ScheduleRequest, session: AsyncSess
     saved = await repo.schedule_play(session, ep, _now())
     await live.program_changed(event_id)
     return saved
+
+
+QUICK_SHOW_PREFIX = "show_"
+
+
+@app.post("/plays/{play_id}/quick-show", response_model=QuickShowResult, status_code=201,
+          dependencies=[Depends(require_admin)])
+async def quick_show(play_id: str, body: QuickShowRequest, session: AsyncSession = Depends(get_session)) -> QuickShowResult:
+    """Run a play without setting up an event. Each play has one standing "quick show" event
+    (id show_<playId>), made on first use, so its join link and QR stay the same and can be
+    shared ahead of time. It borrows the seat map of an event already scheduling the play
+    (when the play paints by seat); otherwise it's whole-venue. With leadSeconds it also runs
+    the play now, exactly like the event's Run now."""
+    play = await repo.get_play(session, play_id)
+    if not play:
+        raise HTTPException(status_code=404, detail="play not found")
+    event_id = QUICK_SHOW_PREFIX + play_id
+    event = await repo.get_event(session, event_id)
+    created = False
+    if not event:
+        targeted = {z for e in play.effects for z in e.zones} - {"ALL"}
+        source = None
+        if targeted:
+            candidates = [e for e in await repo.events_scheduling(session, play_id)
+                          if not e.eventId.startswith(QUICK_SHOW_PREFIX) and targeted <= {z.zoneId for z in e.zones}]
+            source = max(candidates, key=lambda e: e.createdAt, default=None)
+            if not source:
+                raise HTTPException(status_code=422, detail="this play paints by seat, but no event with those seats "
+                                                            "schedules it yet: schedule it in one event first")
+        event_type = None
+        for t in ([source.eventType] if source else []) + ["show", "concert", "sports_game", "opera"]:
+            if not policies.blocked_types(play, await policies.allowed_for(session, t)):
+                event_type = t
+                break
+        if not event_type:
+            raise HTTPException(status_code=422, detail="no event type allows all of this play's effect types")
+        event = Event(
+            eventId=event_id, clientId=play.clientId, eventType=event_type, name=play.name,
+            venue=source.venue if source else "Anywhere", startTimeUtc=_now().replace(microsecond=0),
+            placeId=source.placeId if source else None,
+            zones=[z.model_copy(update={"qrToken": None}) for z in source.zones] if source else [],
+            venueLat=source.venueLat if source else None, venueLng=source.venueLng if source else None,
+            venueRadiusM=source.venueRadiusM if source else None, beaconUuid=source.beaconUuid if source else None,
+        )
+        for zone in event.zones:
+            zone.qrToken = secrets.token_urlsafe(12)
+        try:
+            event = await repo.put_event(session, event)
+            created = True
+        except repo.AlreadyExists:  # another admin tapped at the same moment
+            event = await _event_or_404(session, event_id)
+        _event_cache.pop(event_id, None)
+    run = None
+    if body.leadSeconds is not None:
+        run = await run_now(event_id, RunNowRequest(playId=play_id, leadSeconds=body.leadSeconds), session)
+    return QuickShowResult(eventId=event_id, name=event.name, created=created, run=run)
 
 
 @app.post("/events/{event_id}/run-now", response_model=RunNowResult, status_code=201,

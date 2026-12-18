@@ -24,6 +24,10 @@ final class ApiClient: @unchecked Sendable {
 
     func getEvent(_ eventId: String) async throws -> Event { try await get("/events/\(enc(eventId))") }
 
+    /// Plays anyone may run on their own phone.
+    func catalogPlays() async throws -> [CatalogPlay] { try await get("/catalog/plays") }
+    func catalogPlay(_ playId: String) async throws -> Play { try await get("/catalog/plays/\(enc(playId))") }
+
     func checkin(_ eventId: String, qrToken: String) async throws -> CheckinResponse {
         try await post("/events/\(enc(eventId))/checkin", CheckinRequest(qrToken: qrToken))
     }

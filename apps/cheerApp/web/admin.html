@@ -161,6 +161,7 @@
     .pe-seat.on { outline: 1px solid #fff8; }
     .pe-seat.video::after { content: "▶"; position: absolute; inset: 0; display: grid; place-items: center; font-size: 9px; color: #ddd; }
     .pe-seat.audio::before { content: ""; position: absolute; top: 1px; right: 1px; width: 4px; height: 4px; border-radius: 50%; background: #ffcc33; }
+    .nowrap { white-space: nowrap; }
     .pe-thumb { width: 30px; height: 30px; object-fit: cover; border-radius: 4px; border: 1px solid var(--line); }
     .pe-status { font-size: 11px; color: var(--muted); }
     .pe-inline select { min-width: 0; }
@@ -296,6 +297,7 @@
             <th data-i18n="adminColEffects">Effects</th>
             <th class="hide-sm" data-i18n="adminColDuration">Length</th>
             <th data-i18n="adminColUsedBy">Used by</th>
+            <th></th>
           </tr>
         </thead>
         <tbody id="playRows"></tbody>
@@ -429,7 +431,9 @@
     <p class="sub" id="qrSub"></p>
     <div class="qrBox"><img id="qrImg" alt="" /></div>
     <code id="qrLink" class="qrLink"></code>
+    <p class="sub" id="qrMsg" role="status"></p>
     <div class="actions" style="flex-wrap:wrap">
+      <button type="button" class="btn primary" id="qrRun" hidden data-i18n="adminQuickRunNow">▶ Run now</button>
       <button type="button" class="btn" id="qrCopy" data-i18n="adminCopyLink">Copy link</button>
       <button type="button" class="btn" id="qrShare" data-i18n="adminShare">Share</button>
       <button type="button" class="btn" id="qrDownload" data-i18n="adminDownloadQr">Download QR</button>

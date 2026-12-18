@@ -54,6 +54,21 @@
     #seatPanel button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid #0f0; background: transparent; color: #0f0; cursor: pointer; }
     #seatPanel button.primary { background: #0f0; color: #000; }
     #seatMsg { font-size: 12px; min-height: 1em; margin-top: 8px; color: #fc5; }
+    #catalog {
+      position: fixed; top: 110px; left: 12px; right: 12px; bottom: 12px; overflow: auto; z-index: 2;
+      font: 15px/1.4 -apple-system, system-ui, sans-serif; color: #ddd;
+    }
+    #catalog strong { display: block; color: #0f0; margin-bottom: 8px; }
+    #catalogList a {
+      display: flex; justify-content: space-between; gap: 10px; padding: 12px 14px; margin-bottom: 8px;
+      border: 1px solid #0f0; border-radius: 10px; color: #0f0; text-decoration: none;
+    }
+    #catalogList small { color: #8a8; white-space: nowrap; }
+    #againBtn {
+      position: fixed; left: 50%; bottom: calc(40px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 4;
+      font: 18px -apple-system, system-ui, sans-serif; padding: 12px 26px; border-radius: 10px;
+      border: 1px solid #0f0; background: #000; color: #0f0;
+    }
     #joinGate {
       position: fixed; top: 40px; left: 0; right: 0; bottom: 0; z-index: 2;
       display: flex; align-items: center; justify-content: center; background: #000;
@@ -125,6 +140,11 @@
     </div>
   </div>
   <div id="joinGate"><button id="joinBtn">Tap to join the show</button></div>
+  <button type="button" id="againBtn" hidden>Play again</button>
+  <div id="catalog" hidden>
+    <strong id="catalogTitle">Play on my phone</strong>
+    <div id="catalogList"></div>
+  </div>
   <script type="module" src="./src/main.js?v=dev"></script>
 </body>
 </html>

@@ -56,6 +56,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="cheerapp" android:host="join" />
+                <data android:scheme="cheerapp" android:host="play" />
             </intent-filter>
             <!-- App Links: https://api-cheerapp.refereex.com/join?... (QR codes, shared links) open
                  the app when installed, verified against the server's /.well-known/assetlinks.json. -->

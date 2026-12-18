@@ -49,6 +49,7 @@ struct JoinView: View {
     @State private var server = ""
     @State private var error: String?
     @State private var scanning = false
+    @State private var showCatalog = false
 
     var body: some View {
         ScrollView {
@@ -91,6 +92,12 @@ struct JoinView: View {
                     Text(error).foregroundStyle(Color(red: 1, green: 0.42, blue: 0.42)).padding(.top, 12)
                 }
 
+                Spacer().frame(height: 16)
+                Button { showCatalog = true } label: {
+                    Text(lang.t("play_on_phone")).frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .buttonStyle(.bordered)
+
                 Spacer().frame(height: 32)
                 Button(lang.t("perm_title")) { showPerms = true }.foregroundStyle(muted)
                     .padding(.bottom, 8)
@@ -112,6 +119,12 @@ struct JoinView: View {
         .background(appBackground.ignoresSafeArea())
         .onAppear { server = vm.serverUrl }
         .sheet(isPresented: $showPerms) { ActionPermissionsSheet(perms: vm.permissions, lang: lang) }
+        .sheet(isPresented: $showCatalog) {
+            PlayCatalogSheet(serverUrl: vm.serverUrl, lang: lang) { id in
+                showCatalog = false
+                vm.playSolo(id)
+            }
+        }
         .fullScreenCover(isPresented: $scanning) {
             QRScannerSheet(lang: lang) { code in
                 scanning = false
@@ -176,6 +189,18 @@ struct ShowView: View {
                 .transition(.opacity)
             }
 
+            if vm.isSolo, case .ended = vm.phase {
+                VStack {
+                    Spacer()
+                    Button { vm.playAgain() } label: {
+                        Text(lang.t("solo_again")).font(.system(size: 18, weight: .semibold)).padding(.horizontal, 26).padding(.vertical, 12)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .foregroundStyle(Color(red: 0.016, green: 0.078, blue: 0.04))
+                    .padding(.bottom, 50)
+                }
+            }
+
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .center) {
                     Text(statusText).font(.system(size: 14)).foregroundStyle(accent).frame(maxWidth: .infinity, alignment: .leading)
@@ -192,7 +217,7 @@ struct ShowView: View {
                         .font(.system(size: 12)).foregroundStyle(warn)
                 }
                 HStack(spacing: 18) {
-                    Button(seatLabel) { showSeat = true }.foregroundStyle(accent)
+                    if !vm.isSolo { Button(seatLabel) { showSeat = true }.foregroundStyle(accent) }
                     Button { showPerms = true } label: { Image(systemName: "slider.horizontal.3") }
                         .foregroundStyle(accent)
                         .accessibilityLabel(lang.t("perm_title"))
@@ -226,6 +251,15 @@ struct ShowView: View {
     }
 
     private var statusText: String {
+        if vm.isSolo {
+            switch vm.phase {
+            case .countdown(_, let name, let s): return lang.t("solo_starts_in", name, s)
+            case .live(_, let name): return lang.t("solo_live", name)
+            case .ended: return lang.t("solo_ended")
+            case .downloading(_, let done, let total): return lang.t("solo_downloading", done, total)
+            default: break
+            }
+        }
         switch vm.phase {
         case .joining: return lang.t("joining_event")
         case .syncing(let name): return lang.t("joined", name)
@@ -350,4 +384,45 @@ struct PlayerLayerView: UIViewRepresentable {
     }
 
     func updateUIView(_ v: PlayerView, context: Context) { v.playerLayer.player = player }
+}
+
+
+/// Plays anyone may run on their own phone: tap one and it plays here, now.
+struct PlayCatalogSheet: View {
+    let serverUrl: String
+    let lang: Lang
+    let onPick: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var plays: [CatalogPlay]?
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let plays, !plays.isEmpty {
+                    List(plays) { p in
+                        Button { onPick(p.playId) } label: {
+                            HStack {
+                                Text("▶ " + p.name)
+                                Spacer()
+                                Text(lang.t("catalog_length", max(1, Int((Double(p.durationMs) / 1000).rounded())))).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } else if let error {
+                    Text(error).foregroundStyle(.secondary).padding()
+                } else if plays != nil {
+                    Text(lang.t("catalog_empty")).foregroundStyle(.secondary).padding()
+                } else {
+                    ProgressView()
+                }
+            }
+            .navigationTitle(lang.t("play_on_phone"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(lang.t("seat_close")) { dismiss() } } }
+        }
+        .task {
+            do { plays = try await ApiClient(baseUrl: serverUrl).catalogPlays() } catch { self.error = error.localizedDescription }
+        }
+    }
 }

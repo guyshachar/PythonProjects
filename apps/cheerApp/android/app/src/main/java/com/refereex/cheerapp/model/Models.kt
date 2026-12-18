@@ -94,6 +94,10 @@ data class ScheduledPlay(val scheduleId: String, val startAtUtc: String, val pla
 @Serializable
 data class Program(val eventId: String, val plays: List<ScheduledPlay> = emptyList())
 
+/** A play anyone may run on their own phone (GET /catalog/plays). */
+@Serializable
+data class CatalogPlay(val playId: String, val name: String, val durationMs: Long = 0)
+
 /** What one CueEngine runs: a start time and the actions, offsets relative to it. */
 data class Timeline(val startAtUtc: String, val cues: List<Cue>)
 

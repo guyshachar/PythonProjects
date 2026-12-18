@@ -170,7 +170,8 @@ function renderEvents() {
       el(
         "tr",
         { onclick: () => openDrawer(e.eventId) },
-        el("td", {}, el("div", {}, e.name), el("div", { class: "sub" }, `${e.venue} · ${e.clientName}`)),
+        el("td", {}, el("div", {}, e.name, e.eventId.startsWith("show_") ? [" ", el("span", { class: "chip" }, L("adminQuickShowChip"))] : null),
+          el("div", { class: "sub" }, `${e.venue} · ${e.clientName}`)),
         el("td", { class: "hide-sm" }, enumLabel("eventType", e.eventType)),
         el("td", {}, fmt(e.startTimeUtc)),
         el("td", {}, statusBadge(e.status)),
@@ -276,10 +277,10 @@ function qrSvgUrl(eventId, qrToken, userType) {
   return u.toString();
 }
 
-function openQr(eventName, zoneLabel, qrToken, eventId = null) {
+function openQr(eventName, zoneLabel, qrToken, eventId = null, quickPlayId = null) {
   const id = eventId ?? events.find((x) => x.name === eventName)?.eventId;
   qrState = {
-    eventId: id, name: eventName, zoneLabel,
+    eventId: id, name: eventName, zoneLabel, quickPlayId,
     url: joinUrl(id, qrToken),
     svgUrl: qrSvgUrl(id, qrToken, linkUserType || null),
   };
@@ -289,8 +290,38 @@ function openQr(eventName, zoneLabel, qrToken, eventId = null) {
   $("qrImg").alt = L("adminQrAlt", eventName);
   $("qrLink").textContent = qrState.url;
   $("qrCopy").textContent = L("adminCopyLink");
+  $("qrRun").hidden = !quickPlayId;
+  $("qrMsg").textContent = "";
   openModal($("qrModal"));
 }
+
+// --- Quick show: run a play without setting up an event ------------------------------
+// Each play has one standing quick-show event (show_<playId>), so its link and QR can be shared
+// before the run and stay valid for the next one.
+async function openQuickShow(play, run) {
+  try {
+    const r = await api.quickShow(play.playId, run ? 10 : null);
+    linkUserType = "";
+    openQr(r.name, null, null, r.eventId, play.playId);
+    $("qrSub").textContent = L("adminQuickShowSub");
+    if (r.run) $("qrMsg").textContent = L("adminRunNowDone", r.run.phonesNotified);
+    if (r.created) refresh();
+  } catch (err) {
+    showError(L("errorPrefix", err.message));
+  }
+}
+
+$("qrRun").addEventListener("click", async () => {
+  $("qrRun").disabled = true;
+  try {
+    const r = await api.quickShow(qrState.quickPlayId, 10);
+    $("qrMsg").textContent = L("adminRunNowDone", r.run.phonesNotified);
+  } catch (err) {
+    $("qrMsg").textContent = L("errorPrefix", err.message);
+  } finally {
+    setTimeout(() => ($("qrRun").disabled = false), 3000);
+  }
+});
 
 /** The QR as a PNG (messaging apps don't show SVG), with the event name under it. */
 async function qrPng() {
@@ -684,7 +715,7 @@ const clientName = (id) => clients.find((c) => c.clientId === id)?.name ?? id;
 function renderPlays() {
   const tbody = $("playRows");
   tbody.replaceChildren();
-  if (plays.length === 0) tbody.append(el("tr", {}, el("td", { colspan: "5", class: "empty" }, L("adminNoPlaysInLibrary"))));
+  if (plays.length === 0) tbody.append(el("tr", {}, el("td", { colspan: "6", class: "empty" }, L("adminNoPlaysInLibrary"))));
   const eventName = (id) => events.find((e) => e.eventId === id)?.name ?? id;
   for (const p of plays) {
     tbody.append(
@@ -695,7 +726,14 @@ function renderPlays() {
         el("td", { class: "hide-sm" }, clientName(p.clientId)),
         el("td", {}, String(p.effectCount), " ", p.effectTypes.map((t) => el("span", { class: "chip" }, enumLabel("effectType", t)))),
         el("td", { class: "hide-sm num" }, secs(p.durationMs)),
-        el("td", {}, p.usedByEvents.length ? p.usedByEvents.map((id) => el("span", { class: "chip" }, eventName(id))) : el("span", { class: "sub" }, "—"))
+        el("td", {}, p.usedByEvents.filter((id) => !id.startsWith("show_")).length
+          ? p.usedByEvents.filter((id) => !id.startsWith("show_")).map((id) => el("span", { class: "chip" }, eventName(id)))
+          : el("span", { class: "sub" }, "—")),
+        el("td", { class: "nowrap" },
+          el("button", { type: "button", class: "btn small", title: L("adminQuickRunTitle"),
+            onclick: (ev) => { ev.stopPropagation(); openQuickShow(p, true); } }, L("adminQuickRun")), " ",
+          el("button", { type: "button", class: "btn small", title: L("adminQuickShareTitle"),
+            onclick: (ev) => { ev.stopPropagation(); openQuickShow(p, false); } }, L("adminShare")))
       )
     );
   }

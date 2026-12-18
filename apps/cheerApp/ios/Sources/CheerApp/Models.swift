@@ -249,7 +249,18 @@ struct LocationResult: Codable, Equatable {
     var seatRecognized: Bool?
 }
 
+/// A play anyone may run on their own phone (GET /catalog/plays).
+struct CatalogPlay: Codable, Equatable, Identifiable {
+    let playId: String
+    let name: String
+    var durationMs: Int = 0
+    var id: String { playId }
+}
+
 enum ISOTime {
+    /// "2026-12-18T10:00:03.250Z" for epoch ms.
+    static func string(epochMs: Double) -> String { withFraction.string(from: Date(timeIntervalSince1970: epochMs / 1000)) }
+
     private static let withFraction: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

@@ -266,3 +266,46 @@ def test_upload_a_photo_for_a_play(admin):
         {"assetId": "logo", "type": "image", "url": up["url"], "sha256": up["sha256"]}], "effects": [
         {"id": "p", "offsetMs": 0, "durationMs": 3000, "type": "photo", "params": {"assetId": "logo"}, "zones": ["ALL"]}]})
     assert play.status_code == 201, play.text
+
+
+def test_run_a_play_without_an_event(admin):
+    client_id = _event(admin, _place(admin)["placeId"])["clientId"]
+    play = admin.post("/plays", json={"clientId": client_id, "name": "Pop-up", "effects": [
+        {"id": "a", "offsetMs": 0, "durationMs": 2000, "type": "screen_paint", "params": {"hex": "#00FF00"}, "zones": ["ALL"]}]}).json()
+    r = admin.post(f"/plays/{play['playId']}/quick-show", json={})
+    assert r.status_code == 201, r.text
+    show = r.json()
+    assert show["eventId"] == "show_" + play["playId"] and show["created"] and show["run"] is None
+    assert admin.get(f"/events/{show['eventId']}").json()["name"] == "Pop-up"
+    again = admin.post(f"/plays/{play['playId']}/quick-show", json={"leadSeconds": 10}).json()
+    assert again["eventId"] == show["eventId"] and not again["created"] and again["run"]["scheduleId"]
+    prog = admin.get(f"/events/{show['eventId']}/program").json()
+    assert [p["play"]["playId"] for p in prog["plays"]] == [play["playId"]]
+    assert admin.post("/plays/nope/quick-show", json={}).status_code == 404
+
+
+def test_a_seat_play_borrows_the_seats_of_an_event_that_schedules_it(admin):
+    e = _event(admin, _place(admin)["placeId"])
+    admin.post(f"/events/{e['eventId']}/zones/from-place", json={"granularity": "section"})
+    zones = admin.get(f"/events/{e['eventId']}").json()["zones"]
+    seat = next(z["zoneId"] for z in zones if z["zoneId"] != "ALL")
+    play = admin.post("/plays", json={"clientId": e["clientId"], "name": "Seat", "effects": [
+        {"id": "a", "offsetMs": 0, "durationMs": 2000, "type": "screen_paint", "params": {"hex": "#FF0000"}, "zones": [seat]}]}).json()
+    assert admin.post(f"/plays/{play['playId']}/quick-show", json={}).status_code == 422  # no seats to borrow yet
+    admin.post(f"/events/{e['eventId']}/plays", json={"playId": play["playId"], "startAtUtc": "2030-01-01T00:00:00Z"})
+    show = admin.post(f"/plays/{play['playId']}/quick-show", json={"leadSeconds": 10})
+    assert show.status_code == 201, show.text
+    got = admin.get(f"/events/{show.json()['eventId']}").json()
+    assert seat in {z["zoneId"] for z in got["zones"]} and got["placeId"] == e["placeId"]
+
+
+def test_catalog_lists_only_plays_used_in_an_event(admin):
+    client_id = _event(admin, None)["clientId"]
+    mk = lambda n: admin.post("/plays", json={"clientId": client_id, "name": n, "effects": [
+        {"id": "a", "offsetMs": 0, "durationMs": 1000, "type": "flash", "params": {"frequencyHz": 2}, "zones": ["ALL"]}]}).json()
+    draft, shared = mk("Draft play"), mk("Shared play")
+    admin.post(f"/plays/{shared['playId']}/quick-show", json={})
+    ids = {p["playId"] for p in admin.get("/catalog/plays").json()}
+    assert shared["playId"] in ids and draft["playId"] not in ids
+    assert admin.get(f"/catalog/plays/{shared['playId']}").json()["effects"][0]["type"] == "flash"
+    assert admin.get(f"/catalog/plays/{draft['playId']}").status_code == 404

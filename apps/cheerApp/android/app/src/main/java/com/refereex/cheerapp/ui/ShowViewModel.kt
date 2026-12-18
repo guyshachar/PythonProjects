@@ -23,6 +23,7 @@ import com.refereex.cheerapp.engine.StageState
 import com.refereex.cheerapp.location.LocationReporter
 import com.refereex.cheerapp.model.LocationResultDto
 import com.refereex.cheerapp.model.Program
+import com.refereex.cheerapp.model.Play
 import com.refereex.cheerapp.model.SeatReport
 import com.refereex.cheerapp.net.ApiClient
 import com.refereex.cheerapp.net.JoinTarget
@@ -339,6 +340,7 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
             kotlinx.coroutines.GlobalScope.launch { api.leaveEvent(left.first!!, left.second!!) }
         }
         joinedUserId = null
+        soloAgain = null
         pushedRuns.clear()
         onPushed = null
         target?.let { ShowReminders.cancel(getApplication(), it.eventId) }
@@ -409,6 +411,7 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun run(t: JoinTarget) {
+        t.soloPlayId?.let { return runSolo(it) }
         val api = ApiClient(serverUrl)
         val event = api.getEvent(t.eventId)
         phase = Phase.Syncing(event.name)
@@ -474,18 +477,7 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
             }
             for (sp in p.plays) {
                 if (sp.scheduleId in engines) continue
-                val gated = r.all().mapValues { (_, render) ->
-                    CueRenderer { cue ->
-                        if (cue.type !in allowedActionTypes && cue.type in ACTION_TYPES) return@CueRenderer null
-                        if (screenOff && cue.type in SCREEN_TYPES) return@CueRenderer null
-                        val cancel = render.fire(cue)?.let { track(cue.type, cue.durationMs, it) }
-                        val hint = cue.hint?.takeIf { it.isNotBlank() } ?: return@CueRenderer cancel
-                        // The effect's hint shows over the stage while it runs.
-                        val token = stage.showHint(hint, maxOf(1500L, cue.durationMs))
-                        val stop: () -> Unit = { stage.clearHint(token); cancel?.invoke() }
-                        stop
-                    }
-                }
+                val gated = gatedRenderers(r)
                 val engine = CueEngine(sp.timeline(), { zoneId }, sync::serverNow, gated)
                 engines[sp.scheduleId] = sp.version to engine
                 engine.start(viewModelScope)
@@ -534,6 +526,60 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** The renderers, minus what the fan switched off, with Screen off, running-effect tracking and hints. */
+    private fun gatedRenderers(r: Renderers): Map<String, CueRenderer> {
+        return r.all().mapValues { (_, render) ->
+            CueRenderer { cue ->
+                if (cue.type !in allowedActionTypes && cue.type in ACTION_TYPES) return@CueRenderer null
+                if (screenOff && cue.type in SCREEN_TYPES) return@CueRenderer null
+                val cancel = render.fire(cue)?.let { track(cue.type, cue.durationMs, it) }
+                val hint = cue.hint?.takeIf { it.isNotBlank() } ?: return@CueRenderer cancel
+                // The effect's hint shows over the stage while it runs.
+                val token = stage.showHint(hint, maxOf(1500L, cue.durationMs))
+                val stop: () -> Unit = { stage.clearHint(token); cancel?.invoke() }
+                stop
+            }
+        }
+    }
+
+    // --- Play on my phone: a catalog play on this phone alone, no event ------------------
+    val isSolo: Boolean get() = target?.soloPlayId != null
+    private var soloAgain: (() -> Unit)? = null
+    fun playAgain() { soloAgain?.invoke() }
+    fun playSolo(playId: String) = join(JoinTarget("solo", null, soloPlayId = playId))
+
+    private suspend fun runSolo(playId: String) {
+        val api = ApiClient(serverUrl)
+        val play = api.catalogPlay(playId)
+        phase = Phase.Syncing(play.name)
+        val sync = TimeSync("${api.baseUrl}/time").also { timeSync = it }
+        sync.start(viewModelScope)
+        zoneId = "*"
+        val store = AssetStore(getApplication(), api.http, api::resolveAssetUrl).also { assets = it }
+        store.preload(play.namespacedAssets()) { done, total -> phase = Phase.Downloading("*", done, total) }
+        val r = Renderers(getApplication(), stage, store) { muted }.also { renderers = it }
+        var runNo = 0
+        var program = Program("solo")
+        val start = {
+            engines.values.forEach { it.second.stop() }
+            engines.clear()
+            stage.clear()
+            runNo += 1
+            val startAt = java.time.Instant.ofEpochMilli((sync.serverNow() + SOLO_LEAD_MS).toLong()).toString()
+            val sp = ScheduledPlay("solo-$runNo", startAt, play)
+            program = Program("solo", listOf(sp))
+            val engine = CueEngine(sp.timeline(), { "*" }, sync::serverNow, gatedRenderers(r))
+            engines[sp.scheduleId] = sp.version to engine
+            engine.start(viewModelScope)
+        }
+        soloAgain = start
+        start()
+        while (viewModelScope.isActive) {
+            phase = programPhase(program, sync.serverNow())
+            delay(250)
+        }
+    }
+
     /** Live while any run is playing; otherwise counting down to the next run; else ended. */
     private fun programPhase(program: Program, now: Double): Phase {
         var next: Pair<Double, String>? = null
@@ -573,6 +619,7 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() = leave()
 
     private companion object {
+        const val SOLO_LEAD_MS = 3000.0
         const val TAG = "ShowViewModel"
         /** While nothing is scheduled yet; a live "program_changed" or "run_now" ends the wait sooner. */
         const val PROGRAM_POLL_MS = 60_000L

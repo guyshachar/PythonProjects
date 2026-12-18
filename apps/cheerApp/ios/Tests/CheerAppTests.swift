@@ -172,3 +172,17 @@ final class QuickSwitchTests: XCTestCase {
         XCTAssertTrue(ActionPermissions().muted) // a new screen reads the saved choice
     }
 }
+
+final class SoloPlayTests: XCTestCase {
+    func testPlayingAloneShowsEveryEffectWhateverItsSeats() {
+        let seatOnly = Cue(id: "a", offsetMs: 0, durationMs: 1000, type: "screen_paint", params: [:], zones: ["r01-s01"])
+        XCTAssertTrue(CueScheduling.inScope(seatOnly, zoneId: "*"))
+        XCTAssertFalse(CueScheduling.inScope(seatOnly, zoneId: "ALL"))
+    }
+
+    func testPlayLinksOpenASoloPlay() {
+        XCTAssertEqual(JoinLink.parse("cheerapp://play?id=play_live_demo")?.soloPlayId, "play_live_demo")
+        XCTAssertEqual(JoinLink.parse("https://api-cheerapp.refereex.com/web/index.html?play=p1")?.soloPlayId, "p1")
+        XCTAssertNil(JoinLink.parse("cheerapp://join?event=e1")?.soloPlayId)
+    }
+}

@@ -118,7 +118,7 @@ function getParams() {
   // section/row/seat (+ optional gate) alongside the event id.
   const section = params.get("section"), row = params.get("row"), seatNo = params.get("seat");
   const seat = section && row && seatNo ? { section, row, seat: seatNo, ...(params.get("gate") ? { gate: params.get("gate") } : {}) } : null;
-  return { eventId: params.get("event"), qrToken: params.get("qr"), seat, userType: params.get("userType") };
+  return { eventId: params.get("event"), qrToken: params.get("qr"), seat, userType: params.get("userType"), playId: params.get("play") };
 }
 
 // --- "My seat" (gate/section/row/seat entered by the fan) -------------------
@@ -283,7 +283,8 @@ async function waitForProgram(api, eventId, onWaiting) {
 }
 
 async function main() {
-  const { eventId, qrToken, seat: seatFromUrl, userType } = getParams();
+  const { eventId, qrToken, seat: seatFromUrl, userType, playId } = getParams();
+  if (!eventId && playId) return playSolo(playId);
   if (seatFromUrl) saveSeat(eventId, seatFromUrl);
   let awaitingTap = false;
   let locReporter = null; // not "location": would shadow window.location
@@ -291,6 +292,7 @@ async function main() {
   if (!eventId) {
     removeJoinGate();
     setStatus(t(lang, "noEvent"));
+    showCatalog();
     return;
   }
 
@@ -423,6 +425,68 @@ async function main() {
     wakeLock.stop();
     assetStore.clear();
   });
+}
+
+// --- Play on my phone: a play from the catalog, on this phone alone, no event --------------
+const SOLO_LEAD_MS = 3000;
+
+/** The play list shown when the page is opened without an event: tap one to play it here. */
+async function showCatalog() {
+  const box = document.getElementById("catalog");
+  try {
+    const plays = await new ApiClient(API_BASE).catalogPlays();
+    if (!plays.length) return;
+    document.getElementById("catalogTitle").textContent = t(lang, "catalogTitle");
+    document.getElementById("catalogList").replaceChildren(...plays.map((p) => {
+      const a = document.createElement("a");
+      a.href = `?play=${encodeURIComponent(p.playId)}&lang=${lang}`;
+      a.innerHTML = "<span></span><small></small>";
+      a.firstChild.textContent = "▶ " + p.name;
+      a.lastChild.textContent = t(lang, "catalogLength", Math.max(1, Math.round(p.durationMs / 1000)));
+      return a;
+    }));
+    box.hidden = false;
+  } catch (err) {
+    console.warn("catalog failed", err);
+  }
+}
+
+async function playSolo(playId) {
+  const api = new ApiClient(API_BASE);
+  const tapped = waitForTap();
+  document.getElementById("joinBtn").textContent = t(lang, "soloTapToPlay");
+  setupEffects(lang, () => {});
+  setupQuickSwitches(lang);
+  document.getElementById("seatBtn").hidden = true;
+  const timeSync = new TimeSync(`${API_BASE}/time`);
+  const [play] = await Promise.all([api.catalogPlay(playId), timeSync.start()]);
+  setStatus(t(lang, "soloReady", play.name));
+  const audioHost = document.createElement("div");
+  audioHost.style.display = "none";
+  document.body.appendChild(audioHost);
+  const runner = new ProgramRunner({ stage, audioHost, assetStore: new AssetStore(), timeSync, zoneOf: () => "*" });
+  let runNo = 0;
+  const programAt = () => ({ eventId: "solo", plays: [{ scheduleId: `solo-${++runNo}`, play,
+    startAtUtc: new Date(timeSync.serverNow() + SOLO_LEAD_MS).toISOString() }] });
+  await runner.prepare(programAt(), (done, total) => {
+    if (total > 0) setStatus(t(lang, "downloadingAssetsProgress", "-", done, total));
+  });
+  setStatus(t(lang, "soloReady", play.name));
+  await tapped;
+  removeJoinGate();
+  const wakeLock = new WakeLockKeeper();
+  await wakeLock.start();
+  const again = document.getElementById("againBtn");
+  again.textContent = t(lang, "soloAgain");
+  const start = () => { again.hidden = true; runner.sync(programAt()); };
+  again.addEventListener("click", start);
+  start();
+  setInterval(() => {
+    const pos = runner.position(timeSync.serverNow());
+    if (pos.state === "live") setStatus(t(lang, "soloLive", play.name));
+    else if (pos.state === "upcoming") setStatus(t(lang, "soloStartsIn", play.name, pos.secs));
+    else if (pos.state === "ended") { setStatus(t(lang, "soloEnded", play.name)); again.hidden = false; }
+  }, 250);
 }
 
 main().catch((err) => {

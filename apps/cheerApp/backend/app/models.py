@@ -273,6 +273,18 @@ class RunNowResult(BaseModel):
     phonesNotified: int  # phones connected to the event's live channel right now
 
 
+class QuickShowRequest(BaseModel):
+    # Seconds until the play starts; null = only make sure the show exists (to share its link first).
+    leadSeconds: int | None = Field(default=None, ge=5, le=120)
+
+
+class QuickShowResult(BaseModel):
+    eventId: str
+    name: str
+    created: bool  # this call made the show's event
+    run: RunNowResult | None = None
+
+
 class EventPlay(BaseModel):
     """One scheduled run of a play within an event."""
     scheduleId: str

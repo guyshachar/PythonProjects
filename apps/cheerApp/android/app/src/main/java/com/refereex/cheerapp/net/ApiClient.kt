@@ -8,6 +8,8 @@ import com.refereex.cheerapp.model.JoinRequest
 import com.refereex.cheerapp.model.LocationReport
 import com.refereex.cheerapp.model.LocationResultDto
 import com.refereex.cheerapp.model.Program
+import com.refereex.cheerapp.model.CatalogPlay
+import com.refereex.cheerapp.model.Play
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -46,6 +48,10 @@ class ApiClient(baseUrl: String) {
     private val jsonType = "application/json".toMediaType()
 
     suspend fun getEvent(eventId: String): Event = get("/events/${enc(eventId)}")
+
+    /** Plays anyone may run on their own phone. */
+    suspend fun catalogPlays(): List<CatalogPlay> = get("/catalog/plays")
+    suspend fun catalogPlay(playId: String): Play = get("/catalog/plays/${enc(playId)}")
 
     suspend fun checkin(eventId: String, qrToken: String): CheckinResponse =
         post("/events/${enc(eventId)}/checkin", json.encodeToString(CheckinRequest.serializer(), CheckinRequest(qrToken)))
