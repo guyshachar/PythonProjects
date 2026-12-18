@@ -247,3 +247,22 @@ def test_run_now_and_changes_show_in_the_program_at_once(admin):
     assert len(admin.get(f"/events/{eid}/program").json()["plays"]) == 1
     admin.post(f"/events/{eid}/plays", json={"playId": play["playId"], "startAtUtc": "2030-01-01T20:00:00Z"})
     assert len(admin.get(f"/events/{eid}/program").json()["plays"]) == 2
+
+
+def test_upload_a_photo_for_a_play(admin):
+    png = bytes.fromhex("89504e470d0a1a0a") + b"cheerapp-test-photo" * 10
+    r = admin.post("/assets", content=png, headers={"Content-Type": "image/png"})
+    assert r.status_code == 201, r.text
+    up = r.json()
+    assert up["type"] == "image" and up["url"].startswith("/assets/up_") and up["url"].endswith(".png")
+    assert admin.get(up["url"]).content == png  # served back as-is
+    again = admin.post("/assets", content=png, headers={"Content-Type": "image/png"}).json()
+    assert again["url"] == up["url"]  # same file, same address
+    assert admin.post("/assets", content=b"x", headers={"Content-Type": "application/pdf"}).status_code == 415
+    assert admin.post("/assets", content=b"", headers={"Content-Type": "image/png"}).status_code == 422
+    # a play can use it as a photo effect
+    e = _event(admin, _place(admin)["placeId"])
+    play = admin.post("/plays", json={"clientId": e["clientId"], "name": "Photo", "assets": [
+        {"assetId": "logo", "type": "image", "url": up["url"], "sha256": up["sha256"]}], "effects": [
+        {"id": "p", "offsetMs": 0, "durationMs": 3000, "type": "photo", "params": {"assetId": "logo"}, "zones": ["ALL"]}]})
+    assert play.status_code == 201, play.text

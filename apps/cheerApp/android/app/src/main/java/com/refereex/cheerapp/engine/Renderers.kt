@@ -53,7 +53,13 @@ class StageState {
 }
 
 /** Builds the per-type renderers for one show. Must be called and used on the main thread. */
-class Renderers(context: Context, private val stage: StageState, private val assets: AssetStore) {
+class Renderers(
+    context: Context,
+    private val stage: StageState,
+    private val assets: AssetStore,
+    /** The fan's Mute switch, read when a sound or video starts. */
+    private val isMuted: () -> Boolean = { false },
+) {
     private val main = Handler(Looper.getMainLooper())
     private val torch = Torch(context)
 
@@ -137,8 +143,11 @@ class Renderers(context: Context, private val stage: StageState, private val ass
         }
     }
 
+    /** Mute switch flipped: silence (or restore) every primed sound and video at once. */
+    fun setMuted(on: Boolean) = assets.setVolumeAll(if (on) 0f else 1f)
+
     private fun play(player: Player, cue: Cue) {
-        cue.volume?.let { player.volume = it }
+        player.volume = if (isMuted()) 0f else (cue.volume ?: 1f)
         player.seekTo(0)
         player.play()
     }

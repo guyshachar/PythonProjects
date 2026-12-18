@@ -133,6 +133,7 @@ final class Renderers {
 
     private func play(_ player: AVPlayer, _ cue: Cue) {
         if let v = cue.volume { player.volume = v }
+        player.isMuted = UserDefaults.standard.bool(forKey: ActionPermissions.mutedKey) // the fan's Mute switch
         player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
         player.play()
     }

@@ -60,6 +60,7 @@
     <string name="sign_in_expired">ניסיון הכניסה פג. נסו שוב.</string>
     <string name="signed_in_as">מחובר/ת כ-%1$s</string>
     <string name="sign_out">יציאה</string>
+    <string name="admin_screen">מסך ניהול</string>
     <string name="perm_title">מה הטלפון שלי יכול לעשות</string>
     <string name="perm_short">אפקטים</string>
     <string name="perm_footer">אפקטים כבויים לא יופעלו בטלפון הזה. יש אירועים שלא משתמשים בכל האפקטים.</string>
@@ -77,4 +78,8 @@
     <string name="reminder_3min">%1$s מתחיל בעוד 3 דקות. פתחו את CheerApp והשאירו את המסך דולק.</string>
     <string name="reminder_30s">%1$s מתחיל בעוד 30 שניות! פתחו את CheerApp עכשיו.</string>
     <string name="run_now_notice">%1$s מתחיל בעוד %2$d שניות! פתחו את CheerApp עכשיו.</string>
+    <string name="mute_button">🔊 צליל</string>
+    <string name="muted_button">🔇 מושתק</string>
+    <string name="screen_button">💡 מסך</string>
+    <string name="screen_off_button">⬛ מסך כבוי</string>
 </resources>

@@ -45,6 +45,8 @@ class AssetStore(
     fun image(assetId: String): ImageBitmap? = images[assetId]
     fun player(assetId: String): Player? = players[assetId]
 
+    fun setVolumeAll(volume: Float) = players.values.forEach { it.volume = volume }
+
     /** Downloads, verifies and primes [assets]. Safe to call again as the program changes: an
      * asset id loaded before is replaced (its old player released). */
     suspend fun preload(assets: List<Asset>, onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }) = coroutineScope {

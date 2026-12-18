@@ -96,7 +96,11 @@ final class ShowViewModel: ObservableObject {
     }
 
     private static func gated(_ renderers: [String: CueRenderer], by perms: ActionPermissions) -> [String: CueRenderer] {
-        renderers.mapValues { render in { [weak perms] cue in (perms?.allows(cue.type) ?? true) ? render(cue) : nil } }
+        renderers.mapValues { render in { [weak perms] cue in
+            guard let perms else { return render(cue) }
+            guard perms.shouldRun(cue.type), let cancel = render(cue) else { return nil }
+            return perms.track(cue.type, durationMs: Int(cue.durationMs), cancel)
+        } }
     }
 
     /// The fan changed what their phone may do: tell the server (rejoin is idempotent).
@@ -250,6 +254,7 @@ final class ShowViewModel: ObservableObject {
         }
 
         let r = Renderers(stage: stage, assets: store)
+        permissions.onMuteChange = { [weak store] on in store?.setMuted(on) }
         renderers = r
         func syncEngines(_ p: Program) {
             let wanted = Dictionary(p.plays.map { ($0.scheduleId, $0) }, uniquingKeysWith: { a, _ in a })

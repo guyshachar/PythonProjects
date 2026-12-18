@@ -149,6 +149,45 @@ def get_time() -> TimeResponse:
 
 # --- Clients -----------------------------------------------------------------
 
+# --- Media uploads: photos, videos and sounds that plays show on phones ---------------------
+# The file is the request body (Content-Type says what it is). Stored under its SHA-256, so the
+# same file uploaded twice is stored once and its URL never changes - phones and the edge can
+# cache it for good.
+_UPLOAD_TYPES = {
+    "image/jpeg": ("image", ".jpg"), "image/png": ("image", ".png"), "image/gif": ("image", ".gif"),
+    "image/webp": ("image", ".webp"),
+    "video/mp4": ("video", ".mp4"), "video/quicktime": ("video", ".mov"), "video/webm": ("video", ".webm"),
+    "audio/mpeg": ("audio", ".mp3"), "audio/mp4": ("audio", ".m4a"), "audio/x-m4a": ("audio", ".m4a"),
+    "audio/aac": ("audio", ".aac"), "audio/wav": ("audio", ".wav"), "audio/x-wav": ("audio", ".wav"),
+    "audio/ogg": ("audio", ".ogg"),
+}
+MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+
+
+@app.post("/assets", status_code=201, dependencies=[Depends(require_admin)])
+async def upload_asset(request: Request) -> dict:
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    kind = _UPLOAD_TYPES.get(content_type)
+    if not kind:
+        raise HTTPException(status_code=415, detail=f"unsupported file type {content_type or '(none)'}: "
+                                                    "use a JPEG/PNG/GIF/WebP photo, MP4/MOV/WebM video or MP3/M4A/AAC/WAV/OGG sound")
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"file over {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+    if not data:
+        raise HTTPException(status_code=422, detail="empty file")
+    digest = hashlib.sha256(data).hexdigest()
+    name = f"up_{digest[:32]}{kind[1]}"
+    path = _ASSETS_DIR / name
+    if not path.exists():
+        tmp = path.with_suffix(path.suffix + ".part")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    return {"type": kind[0], "url": f"/assets/{name}", "sha256": digest, "bytes": len(data)}
+
+
 @app.post("/clients", response_model=Client, status_code=201, dependencies=[Depends(require_admin)])
 async def create_client(client: Client, session: AsyncSession = Depends(get_session)) -> Client:
     try:

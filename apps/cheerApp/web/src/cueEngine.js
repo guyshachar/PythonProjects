@@ -250,6 +250,7 @@ export function mediaRenderer(mediaElFor) {
     if (!el) return undefined;
     el.currentTime = 0;
     if ("volume" in cue.params) el.volume = cue.params.volume;
+    el.muted = localStorage.getItem("cheerapp.muted") === "1"; // the fan's Mute switch
     el.play().catch((err) => console.warn("CueEngine: media play() failed", err));
     const handle = setTimeout(() => el.pause(), cue.durationMs);
     return () => {
@@ -270,6 +271,7 @@ export function videoRenderer(mediaElFor) {
     if (!el) return undefined;
     el.currentTime = 0;
     if ("volume" in cue.params) el.volume = cue.params.volume;
+    el.muted = localStorage.getItem("cheerapp.muted") === "1"; // the fan's Mute switch
     el.style.opacity = "1";
     el.play().catch((err) => console.warn("CueEngine: video play() failed", err));
     const hide = () => {

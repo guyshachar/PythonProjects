@@ -95,6 +95,13 @@ enum Strings {
         "sign_in_expired": "That sign-in attempt expired. Try again.",
         "signed_in_as": "Signed in as %@",
         "sign_out": "Sign out",
+        "admin_screen": "Admin screen",
+        "mute": "Mute sound",
+        "unmute": "Turn sound back on",
+        "screen_off": "Switch screen effects off",
+        "screen_on": "Switch screen effects back on",
+        "screen_off_notice": "Screen effects are off.",
+        "muted_notice": "Sound is muted.",
     ]
 
     static let he: [String: String] = [
@@ -172,5 +179,12 @@ enum Strings {
         "sign_in_expired": "ניסיון הכניסה פג. נסו שוב.",
         "signed_in_as": "מחובר/ת כ-%@",
         "sign_out": "יציאה",
+        "admin_screen": "מסך ניהול",
+        "mute": "השתקת צליל",
+        "unmute": "החזרת הצליל",
+        "screen_off": "כיבוי אפקטי מסך",
+        "screen_on": "הפעלת אפקטי מסך מחדש",
+        "screen_off_notice": "אפקטי המסך כבויים.",
+        "muted_notice": "הצליל מושתק.",
     ]
 }

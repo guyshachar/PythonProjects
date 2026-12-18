@@ -226,6 +226,15 @@ export class ApiClient {
     return this._send("GET", path);
   }
 
+  /** Admin: upload a photo, video or sound file. @returns {Promise<{type, url, sha256, bytes}>} */
+  async uploadAsset(file, retried = false) {
+    const headers = { "Content-Type": file.type || "application/octet-stream" };
+    if (this.auth?.accessToken) headers.Authorization = `Bearer ${this.auth.accessToken}`;
+    const res = await fetch(this.baseUrl + "/assets", { method: "POST", cache: "no-store", headers, body: file });
+    if (res.status === 401 && this.auth?.refreshToken && !retried && (await this._refresh())) return this.uploadAsset(file, true);
+    return this._handle(res);
+  }
+
   async _post(path, body) {
     return this._send("POST", path, body);
   }

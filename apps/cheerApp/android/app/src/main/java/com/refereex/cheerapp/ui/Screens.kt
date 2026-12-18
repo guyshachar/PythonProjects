@@ -44,7 +44,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -299,7 +301,7 @@ fun ShowScreen(vm: ShowViewModel) {
             }
             if (vm.qrNotRecognized) Text(stringResource(R.string.qr_not_recognized), color = Color(0xFFFFC857), fontSize = 13.sp)
             if (vm.backgroundedWarning) Text(stringResource(R.string.backgrounded_warning), color = Color(0xFFFFC857), fontSize = 13.sp)
-            Row {
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
                 TextButton(onClick = { showSeatDialog = true }) {
                     val s = vm.seat
                     Text(
@@ -310,6 +312,14 @@ fun ShowScreen(vm: ShowViewModel) {
                 var showPerms by rememberSaveable { mutableStateOf(false) }
                 TextButton(onClick = { showPerms = true }) { Text(stringResource(R.string.perm_short), color = Accent) }
                 if (showPerms) ActionPermissionsDialog(vm) { showPerms = false }
+                TextButton(onClick = vm::toggleMute) {
+                    Text(stringResource(if (vm.muted) R.string.muted_button else R.string.mute_button),
+                        color = if (vm.muted) Color(0xFFFFC857) else Accent)
+                }
+                TextButton(onClick = vm::toggleScreenOff) {
+                    Text(stringResource(if (vm.screenOff) R.string.screen_off_button else R.string.screen_button),
+                        color = if (vm.screenOff) Color(0xFFFFC857) else Accent)
+                }
                 TextButton(onClick = vm::leave) { Text(stringResource(R.string.leave), color = Color.White.copy(alpha = 0.7f)) }
                 if (vm.phase is Phase.Failed) {
                     TextButton(onClick = { vm.retry() }) { Text(stringResource(R.string.retry), color = Accent) }
@@ -418,6 +428,12 @@ fun AccountRow(vm: ShowViewModel, modifier: Modifier = Modifier) {
                 fontSize = 13.sp, color = Color.White.copy(alpha = 0.75f),
                 modifier = Modifier.weight(1f, fill = false),
             )
+            if (a.role == "admin") {
+                val uri = LocalUriHandler.current
+                TextButton(onClick = { uri.openUri(vm.serverUrl.trimEnd('/') + "/web/admin.html") }) {
+                    Text(stringResource(R.string.admin_screen), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Accent)
+                }
+            }
             TextButton(onClick = { vm.signOut() }) {
                 Text(stringResource(R.string.sign_out), fontSize = 13.sp, color = Color.White.copy(alpha = 0.6f))
             }

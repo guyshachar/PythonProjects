@@ -1,7 +1,7 @@
 // Version + default server for the CheerApp iOS app. archive_and_upload.sh bumps
 // CURRENT_PROJECT_VERSION (date-based, YYYYMMDDNN) on every TestFlight upload.
 MARKETING_VERSION = 3.0
-CURRENT_PROJECT_VERSION = 2026121801
+CURRENT_PROJECT_VERSION = 2026121802
 
 // Default API server (editable in the app: Join screen > Server settings). There's no hosted
 // CheerApp backend yet, so this is the dev Mac's LAN address; the phone must be on the same

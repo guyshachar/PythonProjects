@@ -139,3 +139,36 @@ final class ProgramTests: XCTestCase {
         XCTAssertNotEqual(base, LocationSignature(qrToken: nil, seat: SeatReport(section: "A", row: "1", seat: "2"), clearSeat: false, gps: a, beacons: [b1, b2]))
     }
 }
+
+@MainActor
+final class QuickSwitchTests: XCTestCase {
+    override func tearDown() async throws {
+        let p = ActionPermissions()
+        p.setMuted(false)
+        p.setScreenOff(false)
+    }
+
+    func testScreenOffStopsRunningScreenEffectsButNotSound() {
+        let p = ActionPermissions()
+        p.setScreenOff(false)
+        var paintStopped = false, audioStopped = false
+        _ = p.track("screen_paint", durationMs: 5000) { paintStopped = true }
+        _ = p.track("audio", durationMs: 5000) { audioStopped = true }
+        p.setScreenOff(true)
+        XCTAssertTrue(paintStopped)
+        XCTAssertFalse(audioStopped)
+        XCTAssertFalse(p.shouldRun("flash"))
+        XCTAssertTrue(p.shouldRun("audio"))
+        p.setScreenOff(false)
+        XCTAssertTrue(p.shouldRun("flash"))
+    }
+
+    func testMuteIsRememberedAndReported() {
+        let p = ActionPermissions()
+        var reported: Bool?
+        p.onMuteChange = { reported = $0 }
+        p.setMuted(true)
+        XCTAssertEqual(reported, true)
+        XCTAssertTrue(ActionPermissions().muted) // a new screen reads the saved choice
+    }
+}

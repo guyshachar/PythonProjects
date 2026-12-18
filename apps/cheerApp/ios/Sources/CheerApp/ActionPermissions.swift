@@ -28,6 +28,48 @@ final class ActionPermissions: ObservableObject {
         if on { allowed.insert(type) } else { allowed.remove(type) }
         UserDefaults.standard.set(list, forKey: Self.key)
     }
+
+    // --- Quick switches on the show screen, independent of the per-type choices -------------
+    // Mute: every sound (audio and video soundtracks) silent at once, mid-play too. Screen off:
+    // no colours, flashes, photos or videos - running ones stop at once; sound still plays.
+    static let screenTypes: Set<String> = ["screen_paint", "flash", "photo", "video"]
+    static let mutedKey = "cheerMuted"
+    private static let screenOffKey = "cheerScreenOff"
+
+    @Published private(set) var muted = UserDefaults.standard.bool(forKey: ActionPermissions.mutedKey)
+    @Published private(set) var screenOff = UserDefaults.standard.bool(forKey: ActionPermissions.screenOffKey)
+    /// Called with the new value so playing media can be (un)muted at once.
+    var onMuteChange: ((Bool) -> Void)?
+    private var running: [UUID: (type: String, cancel: () -> Void)] = [:]
+
+    func setMuted(_ on: Bool) {
+        muted = on
+        UserDefaults.standard.set(on, forKey: Self.mutedKey)
+        onMuteChange?(on)
+    }
+
+    func setScreenOff(_ on: Bool) {
+        screenOff = on
+        UserDefaults.standard.set(on, forKey: Self.screenOffKey)
+        guard on else { return }
+        for (id, r) in running where Self.screenTypes.contains(r.type) {
+            running[id] = nil
+            r.cancel()
+        }
+    }
+
+    func shouldRun(_ type: String) -> Bool { allows(type) && !(screenOff && Self.screenTypes.contains(type)) }
+
+    /// Remember a running effect so Screen off can stop it; returns its wrapped cancel.
+    func track(_ type: String, durationMs: Int, _ cancel: @escaping () -> Void) -> () -> Void {
+        let id = UUID()
+        running[id] = (type, cancel)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(durationMs + 2000)) { [weak self] in self?.running[id] = nil }
+        return { [weak self] in
+            self?.running[id] = nil
+            cancel()
+        }
+    }
 }
 
 struct ActionPermissionsSheet: View {

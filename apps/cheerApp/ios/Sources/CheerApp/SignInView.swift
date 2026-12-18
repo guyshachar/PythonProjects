@@ -13,6 +13,10 @@ struct AccountRow: View {
                 Text(lang.t("signed_in_as", a.name ?? "+\(a.mobileNo)"))
                     .font(.footnote).foregroundStyle(.white.opacity(0.75))
                 Spacer()
+                if a.role == "admin", let url = URL(string: vm.serverUrl + "/web/admin.html") {
+                    Link(lang.t("admin_screen"), destination: url)
+                        .font(.footnote.weight(.semibold)).foregroundStyle(accent)
+                }
                 Button(lang.t("sign_out")) { Task { await auth.signOut(vm.api) } }
                     .font(.footnote).foregroundStyle(.white.opacity(0.6))
             } else {

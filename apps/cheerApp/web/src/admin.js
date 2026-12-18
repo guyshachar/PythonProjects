@@ -15,6 +15,7 @@
 import { ApiClient } from "./apiClient.js?v=dev";
 import { AuthSession } from "./authSession.js?v=dev";
 import { SUPPORTED_LANGS, applyLangToDocument, detectLang, saveLang, t } from "./i18n.js?v=dev";
+import { createPlayEditor } from "./playEditor.js?v=dev";
 
 // Served by the API itself (/web/ in production) -> same origin; the local dev server (:8080) -> :5100.
 const API_BASE = window.CHEERAPP_API_BASE || (location.pathname.startsWith("/web/") ? location.origin : "http://localhost:5100");
@@ -187,12 +188,19 @@ function renderEvents() {
         el("td", { class: "num hide-sm devicesLink", title: L("adminShowDevices"),
           onclick: (ev) => { ev.stopPropagation(); openDevices(e.eventId, e.name); } }, e.connectedDevices),
         el("td", { class: "num hide-sm" }, e.locatedDevices),
-        el("td", {}, el("button", { type: "button", class: "btn small qr", title: L("adminShowQr"),
+        el("td", {}, el("button", { type: "button", class: "btn small", title: L("adminPreviewTitle"),
+          onclick: (ev) => { ev.stopPropagation(); openPreview(e.eventId); } }, L("adminPreview")), " ",
+          el("button", { type: "button", class: "btn small qr", title: L("adminShowQr"),
           onclick: (ev) => { ev.stopPropagation(); linkUserType = ""; openQr(e.name, null, null, e.eventId); },
           "data-event": e.eventId }, L("adminQr")))
       )
     );
   }
+}
+
+/** The live crowd preview (preview.html) in its own window - one window per event. */
+function openPreview(eventId) {
+  window.open(`preview.html?event=${encodeURIComponent(eventId)}&lang=${lang}`, `cheerapp_preview_${eventId}`, "width=1200,height=800");
 }
 
 // --- Devices in an event ------------------------------------------------------------
@@ -554,7 +562,8 @@ function renderDrawer() {
   drawer.replaceChildren(
     el("button", { type: "button", class: "btn small close", onclick: closeOverlays }, L("adminClose")),
     el("h2", {}, summary.name),
-    el("div", {}, statusBadge(summary.status), " ", el("span", { class: "chip" }, enumLabel("eventType", summary.eventType))),
+    el("div", {}, statusBadge(summary.status), " ", el("span", { class: "chip" }, enumLabel("eventType", summary.eventType)), " ",
+      el("button", { type: "button", class: "btn small", title: L("adminPreviewTitle"), onclick: () => openPreview(summary.eventId) }, L("adminPreview"))),
     el("h3", {}, L("adminSectionDetails")),
     kv([
       [L("adminEventId"), el("code", {}, summary.eventId)],
@@ -714,10 +723,11 @@ async function openPlayModal(playId = null) {
     form.elements.clientId.value = play.clientId;
     form.elements.name.value = play.name;
     form.elements.description.value = play.description ?? "";
-    form.elements.json.value = JSON.stringify({ assets: play.assets, effects: play.effects }, null, 2);
+    playEditor().setValue({ assets: play.assets, effects: play.effects });
   } else {
-    form.elements.json.value = JSON.stringify(PLAY_TEMPLATE, null, 2);
+    playEditor().setValue(PLAY_TEMPLATE);
   }
+  form.elements.json.value = JSON.stringify(playEditor().getValue(), null, 2);
   openModal(form);
 }
 
@@ -726,16 +736,44 @@ $("newPlayBtn").addEventListener("click", () => {
   openPlayModal();
 });
 
+// The visual editor is the source of truth; the Advanced text box mirrors it both ways.
+let _playEditor = null;
+function playEditor() {
+  if (_playEditor) return _playEditor;
+  const json = $("playModal").elements.json;
+  _playEditor = createPlayEditor($("playEditor"), {
+    L,
+    enumLabel,
+    assetUrl: (a) => (/^https?:/.test(a.url) ? a.url : API_BASE + a.url),
+    // Seat maps: events showing this play first, then the rest that have zones.
+    loadSeatMaps: async () => {
+      const using = new Set(plays.find((p) => p.playId === editingPlayId)?.usedByEvents ?? []);
+      return [...events]
+        .sort((a, b) => Number(using.has(b.eventId)) - Number(using.has(a.eventId)))
+        .map((e) => ({ id: e.eventId, name: e.name }));
+    },
+    loadZones: async (eventId) => (await api.getEvent(eventId)).zones ?? [],
+    uploadAsset: (file) => api.uploadAsset(file),
+    onChange: (value) => {
+      if (document.activeElement !== json) json.value = JSON.stringify(value, null, 2);
+      $("playError").textContent = "";
+    },
+  });
+  json.addEventListener("change", () => {
+    try {
+      playEditor().setValue(JSON.parse(json.value));
+      $("playError").textContent = "";
+    } catch (err) {
+      $("playError").textContent = L("peBadJson", err.message);
+    }
+  });
+  return _playEditor;
+}
+
 $("playModal").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const form = ev.target;
-  let body;
-  try {
-    body = JSON.parse(form.elements.json.value);
-  } catch (err) {
-    $("playError").textContent = L("adminBadJson", err.message);
-    return;
-  }
+  const body = playEditor().getValue();
   const play = {
     clientId: form.elements.clientId.value,
     name: form.elements.name.value.trim(),

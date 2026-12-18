@@ -60,6 +60,7 @@
     <string name="sign_in_expired">That sign-in attempt expired. Try again.</string>
     <string name="signed_in_as">Signed in as %1$s</string>
     <string name="sign_out">Sign out</string>
+    <string name="admin_screen">Admin screen</string>
     <string name="perm_title">What my phone may do</string>
     <string name="perm_short">Effects</string>
     <string name="perm_footer">Switched-off effects are skipped on this phone. Some events don\'t use every effect.</string>
@@ -77,4 +78,8 @@
     <string name="reminder_3min">%1$s starts in 3 minutes. Open CheerApp and keep the screen on.</string>
     <string name="reminder_30s">%1$s starts in 30 seconds! Open CheerApp now.</string>
     <string name="run_now_notice">%1$s starts in %2$d seconds! Open CheerApp now.</string>
+    <string name="mute_button">🔊 Sound</string>
+    <string name="muted_button">🔇 Muted</string>
+    <string name="screen_button">💡 Screen</string>
+    <string name="screen_off_button">⬛ Screen off</string>
 </resources>

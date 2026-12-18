@@ -1,4 +1,4 @@
-import { EFFECT_TYPES, allowedEffectTypes, setEffectAllowed } from "./effectPermissions.js?v=dev";
+import { EFFECT_TYPES, allowedEffectTypes, isMuted, isScreenOff, setEffectAllowed, setMuted, setScreenOff } from "./effectPermissions.js?v=dev";
 import { ApiClient } from "./apiClient.js?v=dev";
 import { TimeSync } from "./timeSync.js?v=dev";
 import { ProgramRunner } from "./programRunner.js?v=dev";
@@ -45,6 +45,7 @@ const statusEl = document.getElementById("status");
 // and the join button's text are correct from first paint, not just
 // after async setup. See i18n.js for the en/he→default resolution order.
 const lang = detectLang();
+showAdminLink(lang); // before joining too
 applyLangToDocument(lang);
 document.title = t(lang, "pageTitle");
 document.getElementById("joinBtn").textContent = t(lang, "joinBtn");
@@ -306,6 +307,7 @@ async function main() {
   api.joinEvent(eventId, userIdFor(eventId), ["fans", "supporters", "public_crowd"].includes(userType) ? userType : null,
     allowedEffectTypes()).catch(() => {});
   setupEffects(lang, () => api.joinEvent(eventId, userIdFor(eventId), null, allowedEffectTypes()).catch(() => {}));
+  setupQuickSwitches(lang);
   const stopPresence = keepPresence(eventId, userIdFor(eventId));
   // Closing the page = leaving: the admin's counts drop at once.
   window.addEventListener("pagehide", () => {
@@ -429,6 +431,36 @@ main().catch((err) => {
   console.error(err);
 });
 
+
+/** "Admin" link for a browser signed in to the admin screen as an admin (same saved sign-in). */
+function showAdminLink(lang) {
+  try {
+    const saved = JSON.parse(localStorage.getItem("cheerapp.auth") || "null");
+    const link = document.getElementById("adminLink");
+    if (link && saved?.accessToken && saved.account?.role === "admin") {
+      link.textContent = t(lang, "adminLink");
+      link.hidden = false;
+    }
+  } catch {}
+}
+
+/** Mute and Screen off buttons: take effect at once, mid-play too, and are remembered. */
+function setupQuickSwitches(lang) {
+  const mute = document.getElementById("muteBtn");
+  const screen = document.getElementById("screenBtn");
+  const show = () => {
+    mute.textContent = t(lang, isMuted() ? "mutedBtn" : "muteBtn");
+    mute.setAttribute("aria-pressed", String(isMuted()));
+    mute.title = t(lang, "muteTitle");
+    screen.textContent = t(lang, isScreenOff() ? "screenOffBtn" : "screenBtn");
+    screen.setAttribute("aria-pressed", String(isScreenOff()));
+    screen.title = t(lang, "screenTitle");
+  };
+  mute.onclick = () => { setMuted(!isMuted()); show(); };
+  screen.onclick = () => { setScreenOff(!isScreenOff()); show(); };
+  setMuted(isMuted()); // apply to media already on the page
+  show();
+}
 
 /** "Effects" button + panel: the fan's on/off per effect type. */
 function setupEffects(lang, onChange) {

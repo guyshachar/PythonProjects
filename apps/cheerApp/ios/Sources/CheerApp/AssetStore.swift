@@ -27,6 +27,9 @@ final class AssetStore {
     func image(_ assetId: String) -> UIImage? { images[assetId] }
     func player(_ assetId: String) -> AVPlayer? { players[assetId] }
 
+    /// The fan's Mute switch: silence (or restore) every primed sound and video at once.
+    func setMuted(_ on: Bool) { players.values.forEach { $0.isMuted = on } }
+
     /// Downloads, verifies and primes assets. Safe to call again as the program changes: an
     /// asset id loaded before is replaced.
     func preload(_ assets: [Asset], onProgress: @escaping (Int, Int) -> Void = { _, _ in }) async throws {

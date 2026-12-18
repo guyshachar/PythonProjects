@@ -44,6 +44,8 @@ enum class SignInError { Expired }
 
 /** Action types a fan can switch off, in display order. */
 val ACTION_TYPES = listOf("screen_paint", "flash", "photo", "video", "audio")
+/** What the Screen off switch stops (sound keeps playing). */
+val SCREEN_TYPES = setOf("screen_paint", "flash", "photo", "video")
 
 /** Sign-in dialog progress. errorText is a server message (already readable). */
 data class SignInState(
@@ -153,6 +155,40 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
             app.getString(com.refereex.cheerapp.R.string.run_now_notice, sp.play.name, msg.leadSeconds),
             "cheerapp://join?event=${java.net.URLEncoder.encode(t.eventId, "UTF-8")}")
         onPushed?.invoke()
+    }
+
+    // --- Quick switches on the show screen, independent of the per-type choices -------------
+    // Mute: every sound (audio and video soundtracks) silent at once, mid-play too. Screen off:
+    // no colours, flashes, photos or videos - running ones stop at once; sound still plays.
+    var muted by mutableStateOf(prefs.getBoolean("muted", false))
+        private set
+    var screenOff by mutableStateOf(prefs.getBoolean("screenOff", false))
+        private set
+    private val running = mutableMapOf<Long, Pair<String, () -> Unit>>()
+    private var runningSeq = 0L
+
+    fun toggleMute() {
+        muted = !muted
+        prefs.edit().putBoolean("muted", muted).apply()
+        renderers?.setMuted(muted)
+    }
+
+    fun toggleScreenOff() {
+        screenOff = !screenOff
+        prefs.edit().putBoolean("screenOff", screenOff).apply()
+        if (!screenOff) return
+        running.entries.filter { it.value.first in SCREEN_TYPES }.forEach { (id, r) ->
+            running.remove(id)
+            r.second()
+        }
+    }
+
+    /** Remember a running effect so Screen off can stop it; returns its wrapped cancel. */
+    private fun track(type: String, durationMs: Long, cancel: () -> Unit): () -> Unit {
+        val id = ++runningSeq
+        running[id] = type to cancel
+        viewModelScope.launch { delay(durationMs + 2000); running.remove(id) }
+        return { running.remove(id); cancel() }
     }
 
     fun setActionAllowed(type: String, allowed: Boolean) {
@@ -428,7 +464,7 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
         }
         prepare(program) { done, total -> phase = Phase.Downloading(zoneId, done, total) }
 
-        val r = Renderers(getApplication(), stage, store).also { renderers = it }
+        val r = Renderers(getApplication(), stage, store) { muted }.also { renderers = it }
         fun sync(p: Program) {
             val wanted = p.plays.associateBy { it.scheduleId }
             engines.entries.removeAll { (id, run) ->
@@ -441,7 +477,8 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
                 val gated = r.all().mapValues { (_, render) ->
                     CueRenderer { cue ->
                         if (cue.type !in allowedActionTypes && cue.type in ACTION_TYPES) return@CueRenderer null
-                        val cancel = render.fire(cue)
+                        if (screenOff && cue.type in SCREEN_TYPES) return@CueRenderer null
+                        val cancel = render.fire(cue)?.let { track(cue.type, cue.durationMs, it) }
                         val hint = cue.hint?.takeIf { it.isNotBlank() } ?: return@CueRenderer cancel
                         // The effect's hint shows over the stage while it runs.
                         val token = stage.showHint(hint, maxOf(1500L, cue.durationMs))

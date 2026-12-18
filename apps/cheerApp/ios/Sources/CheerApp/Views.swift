@@ -139,10 +139,12 @@ struct ShowView: View {
     @Binding var langRaw: String
     @State private var showSeat = false
     @State private var showPerms = false
+    @ObservedObject private var perms: ActionPermissions
 
     init(vm: ShowViewModel, lang: Lang, langRaw: Binding<String>) {
         self.vm = vm
         self.stage = vm.stage
+        self.perms = vm.permissions
         self.lang = lang
         self._langRaw = langRaw
     }
@@ -184,11 +186,26 @@ struct ShowView: View {
                 }
                 if vm.qrNotRecognized { Text(lang.t("qr_not_recognized")).font(.system(size: 13)).foregroundStyle(warn) }
                 if vm.backgroundedWarning { Text(lang.t("backgrounded_warning")).font(.system(size: 13)).foregroundStyle(warn) }
+                if perms.screenOff || perms.muted {
+                    Text([perms.screenOff ? lang.t("screen_off_notice") : nil, perms.muted ? lang.t("muted_notice") : nil]
+                        .compactMap { $0 }.joined(separator: " "))
+                        .font(.system(size: 12)).foregroundStyle(warn)
+                }
                 HStack(spacing: 18) {
                     Button(seatLabel) { showSeat = true }.foregroundStyle(accent)
                     Button { showPerms = true } label: { Image(systemName: "slider.horizontal.3") }
                         .foregroundStyle(accent)
                         .accessibilityLabel(lang.t("perm_title"))
+                    Button { perms.setMuted(!perms.muted) } label: {
+                        Image(systemName: perms.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    }
+                    .foregroundStyle(perms.muted ? warn : accent)
+                    .accessibilityLabel(lang.t(perms.muted ? "unmute" : "mute"))
+                    Button { perms.setScreenOff(!perms.screenOff) } label: {
+                        Image(systemName: perms.screenOff ? "lightbulb.slash.fill" : "lightbulb.fill")
+                    }
+                    .foregroundStyle(perms.screenOff ? warn : accent)
+                    .accessibilityLabel(lang.t(perms.screenOff ? "screen_on" : "screen_off"))
                     Button(lang.t("leave")) { vm.leave() }.foregroundStyle(.white.opacity(0.7))
                     if case .failed = vm.phase { Button(lang.t("retry")) { vm.retry() }.foregroundStyle(accent) }
                 }

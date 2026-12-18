@@ -35,10 +35,12 @@
     #effectsList label { display: block; padding: 6px 0; }
     #effectsFooter { font-size: 12px; color: #8a8; margin: 8px 0; }
     #effectsPanel button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid #0f0; background: transparent; color: #0f0; }
-    #seatBtn, #effectsBtn {
+    #seatBtn, #effectsBtn, #muteBtn, #screenBtn {
       font: inherit; color: #0f0; background: transparent; border: 1px solid #0f0;
       border-radius: 4px; padding: 2px 8px; cursor: pointer; flex: 0 0 auto;
     }
+    #adminLink { color: #0f0; border: 1px solid #0f0; border-radius: 4px; padding: 2px 8px; text-decoration: none; flex: 0 0 auto; }
+    #muteBtn[aria-pressed=true], #screenBtn[aria-pressed=true] { background: #0f0; color: #000; }
     #seatPanel {
       position: fixed; top: 44px; left: 12px; right: 12px; z-index: 3; display: none;
       background: #111; border: 1px solid #0f0; border-radius: 10px; padding: 14px;
@@ -81,6 +83,9 @@
     <div id="status">Loading…</div>
     <button type="button" id="seatBtn">My seat</button>
     <button type="button" id="effectsBtn">Effects</button>
+    <button type="button" id="muteBtn" aria-pressed="false">🔊 Sound</button>
+    <button type="button" id="screenBtn" aria-pressed="false">💡 Screen</button>
+    <a id="adminLink" href="admin.html" hidden>Admin</a>
     <div id="langSwitch">
       <button type="button" data-lang="en">EN</button>
       <button type="button" data-lang="he">עב</button>
