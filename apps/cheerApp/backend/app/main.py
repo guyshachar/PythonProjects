@@ -24,7 +24,7 @@ from jsonschema import Draft202012Validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import auth, demo_loop, places, policies
+from app import auth, demo_loop, live, location_buffer, places, policies
 from app import location as loc
 from app.auth import CurrentUser, optional_user, require_admin
 from app import repository as repo
@@ -82,9 +82,13 @@ async def lifespan(app: FastAPI):
     auth.settings()  # fail fast on missing prod config
     await auth.bootstrap_admins()
     loop_task = demo_loop.start()  # optional repeating demo shows (CHEERAPP_DEMO_LOOPS)
+    location_buffer.start()
+    await live.start()
     yield
+    await live.stop()
     if loop_task:
         loop_task.cancel()
+    await location_buffer.stop()
     await engine.dispose()
 
 
@@ -253,7 +257,9 @@ async def update_play(play_id: str, body: Play, session: AsyncSession = Depends(
             blocked[e.eventId] = b
     if blocked:
         raise HTTPException(status_code=422, detail=f"effect types not allowed in events that schedule this play: {blocked}")
-    return await repo.replace_play(session, play)
+    saved = await repo.replace_play(session, play)
+    await live.program_changed(*(e.eventId for e in await repo.events_scheduling(session, play_id)))
+    return saved
 
 
 @app.delete("/plays/{play_id}", status_code=204, dependencies=[Depends(require_admin)])
@@ -508,13 +514,44 @@ async def join_qr(
 
 @app.get("/events/{event_id}", response_model=Event)
 async def get_event(event_id: str, request: Request, session: AsyncSession = Depends(get_session)) -> Response:
-    return _cacheable(request, await _event_or_404(session, event_id))
+    return _cacheable(request, await _event_cached(session, event_id))
 
 
 async def _event_or_404(session: AsyncSession, event_id: str) -> Event:
     event = await repo.get_event(session, event_id)
     if not event:
         raise HTTPException(status_code=404, detail="event not found")
+    return event
+
+
+# Location reports and joins arrive by the thousand during a show; they only need the
+# event's zones and venue, so those are kept in memory briefly instead of read every time.
+_EVENT_CACHE_SECONDS = 5.0
+_event_cache: dict[str, tuple[float, Event]] = {}
+
+
+# Phone traffic that doesn't change an event; any other write clears the cache at once.
+_PHONE_WRITES = ("/location", "/users", "/checkin")
+
+
+@app.middleware("http")
+async def _drop_event_cache_on_admin_writes(request: Request, call_next):
+    response = await call_next(request)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and not request.url.path.endswith(_PHONE_WRITES) \
+            and "/users/" not in request.url.path:
+        _event_cache.clear()
+        _program_cache.clear()
+    return response
+
+
+async def _event_cached(session: AsyncSession, event_id: str) -> Event:
+    hit = _event_cache.get(event_id)
+    if hit and time.monotonic() - hit[0] < _EVENT_CACHE_SECONDS:
+        return hit[1]
+    event = await _event_or_404(session, event_id)
+    _event_cache[event_id] = (time.monotonic(), event)
+    if len(_event_cache) > 500:
+        _event_cache.clear()
     return event
 
 
@@ -527,9 +564,12 @@ def _window(sp: ScheduledPlay) -> tuple[datetime, datetime]:
 async def list_events(session: AsyncSession = Depends(get_session)) -> list[EventSummary]:
     """Admin monitoring list — every event with its derived status, program
     summary, user counts and live counters (see EventSummary)."""
+    await location_buffer.flush()  # admin view: include reports not yet written
     now = _now()
     await repo.purge_stale_users(session, now - USER_RETENTION)
     rows = await repo.list_events(session)
+    phones = await live.fan_counts()
+    checkins = await live.counters([f"checkins:{e.eventId}" for e, _ in rows])
     programs = await repo.get_programs(session)
     counts = await repo.user_counts(session, now - LOCATION_ACTIVE_WINDOW)
 
@@ -547,7 +587,7 @@ async def list_events(session: AsyncSession = Depends(get_session)) -> list[Even
             status = "scheduled"
         upcoming = [sp for sp in program if sp.startAtUtc > now]
         c = counts.get(event.eventId, {"byType": {}, "located": 0})
-        room = _rooms.get(event.eventId)
+        ck = checkins.get(f"checkins:{event.eventId}", {})
         out.append(
             EventSummary(
                 eventId=event.eventId,
@@ -570,9 +610,9 @@ async def list_events(session: AsyncSession = Depends(get_session)) -> list[Even
                 programEndAtUtc=max((e for _, e in windows), default=None),
                 users=sum(c["byType"].values()),
                 usersByType=c["byType"],
-                connectedDevices=room.fan_count if room else 0,
-                checkins=sum(_checkins.get(event.eventId, Counter()).values()),
-                checkinsByZone=dict(_checkins.get(event.eventId, Counter())),
+                connectedDevices=phones.get(event.eventId, 0),
+                checkins=sum(ck.values()),
+                checkinsByZone=ck,
                 locatedDevices=c["located"],
             )
         )
@@ -594,7 +634,9 @@ async def schedule_play(event_id: str, body: ScheduleRequest, session: AsyncSess
     if blocked := policies.blocked_types(play, await policies.allowed_for(session, event.eventType)):
         raise HTTPException(status_code=422, detail=f"{event.eventType} events don't allow these effect types: {blocked}")
     ep = EventPlay(scheduleId=f"sched_{secrets.token_hex(6)}", eventId=event_id, playId=play.playId, startAtUtc=body.startAtUtc)
-    return await repo.schedule_play(session, ep, _now())
+    saved = await repo.schedule_play(session, ep, _now())
+    await live.program_changed(event_id)
+    return saved
 
 
 @app.post("/events/{event_id}/run-now", response_model=RunNowResult, status_code=201,
@@ -617,12 +659,10 @@ async def run_now(event_id: str, body: RunNowRequest, session: AsyncSession = De
     ep = await repo.schedule_play(
         session, EventPlay(scheduleId=f"sched_{secrets.token_hex(6)}", eventId=event_id, playId=play.playId, startAtUtc=start), _now()
     )
-    room = _rooms.get(event_id)
-    phones = room.fan_count if room else 0
-    if room:
-        sp = ScheduledPlay(scheduleId=ep.scheduleId, startAtUtc=start, play=play)
-        await room.broadcast({"type": "run_now", "leadSeconds": body.leadSeconds,
-                              "scheduledPlay": json.loads(sp.model_dump_json())})
+    phones = await live.fan_count(event_id)
+    sp = ScheduledPlay(scheduleId=ep.scheduleId, startAtUtc=start, play=play)
+    await live.send(event_id, {"type": "run_now", "leadSeconds": body.leadSeconds, "v": time.time_ns() // 1_000_000,
+                               "scheduledPlay": json.loads(sp.model_dump_json())})
     return RunNowResult(scheduleId=ep.scheduleId, startAtUtc=start, phonesNotified=phones)
 
 
@@ -630,6 +670,7 @@ async def run_now(event_id: str, body: RunNowRequest, session: AsyncSession = De
 async def unschedule_play(event_id: str, schedule_id: str, session: AsyncSession = Depends(get_session)) -> Response:
     if not await repo.unschedule_play(session, event_id, schedule_id):
         raise HTTPException(status_code=404, detail="scheduled play not found")
+    await live.program_changed(event_id)
     return Response(status_code=204)
 
 
@@ -638,13 +679,26 @@ async def get_program(event_id: str, request: Request, session: AsyncSession = D
     """Every play scheduled in the event, with full effects + assets, in start
     order — what fan clients pre-fetch and run. Clients re-poll it to pick up
     plays scheduled or edited after they joined."""
+    hit = _program_cache.get(event_id)
+    if hit and time.monotonic() - hit[0] < _PROGRAM_CACHE_SECONDS:
+        return _cacheable(request, hit[1])
     event = await _event_or_404(session, event_id)
     allowed = set(await policies.allowed_for(session, event.eventType))
     plays = [
         sp.model_copy(update={"play": sp.play.model_copy(update={"effects": [a for a in sp.play.effects if a.type in allowed]})})
         for sp in await repo.get_program(session, event_id)
     ]
-    return _cacheable(request, Program(eventId=event_id, plays=plays))
+    program = Program(eventId=event_id, plays=plays)
+    _program_cache[event_id] = (time.monotonic(), program)
+    return _cacheable(request, program)
+
+
+# Each process keeps an event's program briefly (phones mostly get it from Cloudflare, but not
+# all). Any program change - in any process - drops it at once via live.program_change_hooks,
+# so a download after "program_changed" never gets the old one.
+_PROGRAM_CACHE_SECONDS = 30.0
+_program_cache: dict[str, tuple[float, Program]] = {}
+live.program_change_hooks.append(lambda event_id: _program_cache.pop(event_id, None))
 
 
 # --- Event-type effect policy (app/policies.py) -------------------------------
@@ -662,7 +716,11 @@ async def save_event_type_policy(event_type: str, body: EventTypePolicyUpdate,
     running, but phones no longer receive the effects this removes."""
     if event_type not in policies.EVENT_TYPES:
         raise HTTPException(status_code=404, detail="unknown event type")
-    return await policies.save(session, event_type, body.allowedEffectTypes)
+    saved = await policies.save(session, event_type, body.allowedEffectTypes)
+    # Phones in live events of this type get the filtered program now.
+    affected = [eid for eid in await live.live_event_ids() if (e := await repo.get_event(session, eid)) and e.eventType == event_type]
+    await live.program_changed(*affected)
+    return saved
 
 
 # --- Users -------------------------------------------------------------------
@@ -677,7 +735,7 @@ async def join_event(
     """A phone joining the event (idempotent — rejoining keeps joinedAt and the
     location state, and updates userType only if one is given). Signing in is
     optional for fans: with a valid token the participant is linked to the account."""
-    event = await _event_or_404(session, event_id)
+    event = await _event_cached(session, event_id)
     prior = await repo.get_event_user(session, event_id, body.userId)
     now = _now()
     user_type = body.userType or (prior.user_type if prior else event.defaultUserType)
@@ -718,15 +776,16 @@ async def event_devices(event_id: str, session: AsyncSession = Depends(get_sessi
     """Every phone in the event: its CheerApp id, platform/model/app version, whether it's on
     the live channel and located now, its zone, and - if the fan signed in - their mobile and
     name. Connected phones first, then most recently seen."""
+    await location_buffer.flush()  # admin view: include reports not yet written
     event = await _event_or_404(session, event_id)
     labels = {z.zoneId: z.label for z in event.zones}
-    room = _rooms.get(event_id)
-    live = room.fan_user_ids() if room else set()
+    live_ids = await live.fan_user_ids(event_id)
+    connected_total = await live.fan_count(event_id)
     located_since = _now() - LOCATION_ACTIVE_WINDOW
     devices = [
         DeviceInfo(
             userId=u.user_id, userType=u.user_type, platform=u.platform, deviceModel=u.device_model,
-            appVersion=u.app_version, connected=u.user_id in live,
+            appVersion=u.app_version, connected=u.user_id in live_ids,
             located=bool(u.located_at and u.located_at >= located_since),
             zoneId=u.zone_id, zoneLabel=labels.get(u.zone_id) if u.zone_id else None,
             source=u.source, confidence=u.confidence, inVenue=u.in_venue,
@@ -737,7 +796,7 @@ async def event_devices(event_id: str, session: AsyncSession = Depends(get_sessi
     ]
     devices.sort(key=lambda d: (not d.connected, -d.lastSeenAt.timestamp()))
     known = {d.userId for d in devices}
-    unidentified = (room.fan_count if room else 0) - len(live & known)
+    unidentified = connected_total - len(live_ids & known)
     return DeviceList(devices=devices, unidentifiedConnections=max(0, unidentified))
 
 
@@ -746,6 +805,7 @@ async def leave_event(event_id: str, user_id: str, session: AsyncSession = Depen
     """The fan left the event (Leave in the app, or the web page closed): forget the phone, so
     users / located / zone counts drop at once instead of after the location window. The
     random per-event userId is the only handle, as for location reports."""
+    await location_buffer.forget(event_id, user_id)
     await repo.delete_event_user(session, event_id, user_id)
     return Response(status_code=204)
 
@@ -755,14 +815,13 @@ async def checkin(event_id: str, body: CheckinRequest, session: AsyncSession = D
     zone_id = await repo.resolve_qr_token(session, event_id, body.qrToken)
     if not zone_id:
         raise HTTPException(status_code=404, detail="unrecognized QR token for this event")
-    _checkins.setdefault(event_id, Counter())[zone_id] += 1
+    await live.count(f"checkins:{event_id}", zone_id)
     return CheckinResponse(zoneId=zone_id)
 
 
 # Successful check-ins per event per zone, for the admin monitoring screen.
 # Per-process and in-memory (resets on restart) — a monitoring signal, not an
 # attendance record.
-_checkins: dict[str, Counter] = {}
 
 
 # --- Fan location ------------------------------------------------------------
@@ -794,10 +853,10 @@ async def report_location(
     """Fuses a user's seat / QR / beacon / GPS signals into one zone
     (app/location.py) and stores it on the user. The client should adopt the
     returned zoneId for effect scoping. Implicitly joins an unknown user with
-    the event's default user type."""
-    event = await _event_or_404(session, event_id)
+    the event's default user type. The write is batched (app/location_buffer.py)."""
+    event = await _event_cached(session, event_id)
 
-    prior = await repo.get_event_user(session, event_id, body.userId)
+    prior = location_buffer.prior(event_id, body.userId) or await repo.get_event_user(session, event_id, body.userId)
     qr_zone = prior.qr_zone_id if prior else None
     if body.qrToken:
         resolved = await repo.resolve_qr_token(session, event_id, body.qrToken)
@@ -823,13 +882,12 @@ async def report_location(
     beacon_zone, _ = loc.beacon_zone(venue, readings, previous_beacon)
 
     now = _now()
-    await repo.upsert_event_user(
-        session,
+    location_buffer.put(
         {
             "event_id": event_id,
             "user_id": body.userId,
             "user_type": prior.user_type if prior else event.defaultUserType,
-            "joined_at": now,
+            "joined_at": prior.joined_at if prior else now,
             "zone_id": result.zone_id,
             "source": result.source,
             "confidence": result.confidence,
@@ -843,8 +901,7 @@ async def report_location(
             "accuracy_m": gps.accuracy_m if gps else (prior.accuracy_m if prior else None),
             "located_at": now,
             "updated_at": now,
-        },
-        insert_only=("joined_at", "user_type"),
+        }
     )
     return LocationResult(
         zoneId=result.zone_id,
@@ -860,6 +917,7 @@ async def get_crowd(event_id: str, session: AsyncSession = Depends(get_session))
     """Admin: where the crowd is right now — users per zone (by signal source),
     users per user type, and GPS points for the map. Location stats only count
     users who reported within LOCATION_ACTIVE_WINDOW."""
+    await location_buffer.flush()  # admin view: include reports not yet written
     event = await _event_or_404(session, event_id)
     rows = await repo.active_located_users(session, event_id, _now() - LOCATION_ACTIVE_WINDOW)
 
@@ -891,38 +949,6 @@ async def get_crowd(event_id: str, session: AsyncSession = Depends(get_session))
 # sync mechanism itself — see docs/ARCHITECTURE.md §4. Fan-out only, no
 # per-connection state beyond membership in an event's room.
 
-class _EventRoom:
-    def __init__(self) -> None:
-        self.connections: set[WebSocket] = set()
-        self.fans: set[WebSocket] = set()  # subset of connections that joined with ?role=fan
-        self.fan_users: dict[WebSocket, str] = {}  # fan connection -> the phone's userId, if it said
-
-    def fan_user_ids(self) -> set[str]:
-        return set(self.fan_users.values())
-
-    @property
-    def fan_count(self) -> int:
-        return len(self.fans)
-
-    def discard(self, ws: WebSocket) -> None:
-        self.connections.discard(ws)
-        self.fans.discard(ws)
-        self.fan_users.pop(ws, None)
-
-    async def broadcast(self, message: dict) -> None:
-        dead = []
-        for ws in self.connections:
-            try:
-                await ws.send_json(message)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.discard(ws)
-
-
-_rooms: dict[str, _EventRoom] = {}
-
-
 @app.websocket("/events/{event_id}/live")
 async def live_control(
     websocket: WebSocket, event_id: str, role: str = Query("operator"), token: str | None = Query(None),
@@ -936,21 +962,24 @@ async def live_control(
         await websocket.close(code=4401)
         return
     await websocket.accept()
-    room = _rooms.setdefault(event_id, _EventRoom())
+    room = live.join(event_id)
     room.connections.add(websocket)
     if role == "fan":
         room.fans.add(websocket)
         if userId:
             room.fan_users[websocket] = userId
+        # Tell a (re)connecting phone the program version, so it re-downloads the program and
+        # picks up whatever went out while it was disconnected (e.g. a Run now).
+        await websocket.send_json({"type": "program_changed", "v": live.program_version(event_id)})
     try:
         while True:
             # Only an operator client is expected to send; fans just listen.
             # Any inbound message is broadcast verbatim to the room.
             message = await websocket.receive_json()
             if role != "fan":
-                await room.broadcast(message)
+                await live.send(event_id, message)
     except (WebSocketDisconnect, RuntimeError, ValueError):
         pass  # closed, dropped, or sent garbage
     finally:
         # However the connection ends, it stops counting as a connected device.
-        room.discard(websocket)
+        live.leave(event_id, websocket)

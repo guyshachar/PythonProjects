@@ -13,7 +13,11 @@ import os
 @MainActor
 final class LocationReporter: NSObject, CLLocationManagerDelegate {
     private static let log = Logger(subsystem: "com.guyshachar.cheerapp", category: "Location")
+    /// Signals are checked every 10 s, but a report only goes out when they changed (see
+    /// LocationSignature), or once a minute so the phone still counts as located (the server's
+    /// window is 2 minutes). At stadium scale this cuts location traffic by an order of magnitude.
     private static let reportInterval: UInt64 = 10_000_000_000
+    static let heartbeat: TimeInterval = 60
     private static let beaconWindow: TimeInterval = 10
 
     let userId: String = "ios_" + (0..<12).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
@@ -29,6 +33,8 @@ final class LocationReporter: NSObject, CLLocationManagerDelegate {
     private(set) var seat: SeatReport?
     private var clearSeat = false
     private var task: Task<Void, Never>?
+    private var sentSignature: LocationSignature?
+    private var sentAt = Date.distantPast
 
     init(api: ApiClient, eventId: String, qrToken: String?, beaconUuid: String?, onZone: @escaping (LocationResult) -> Void) {
         self.api = api
@@ -47,9 +53,10 @@ final class LocationReporter: NSObject, CLLocationManagerDelegate {
         if manager.authorizationStatus == .notDetermined { manager.requestWhenInUseAuthorization() }
         startSensors()
         task = Task { [weak self] in
+            _ = await self?.report(force: true)
             while !Task.isCancelled {
-                _ = await self?.report()
                 try? await Task.sleep(nanoseconds: Self.reportInterval)
+                _ = await self?.report(force: false)
             }
         }
     }
@@ -65,7 +72,7 @@ final class LocationReporter: NSObject, CLLocationManagerDelegate {
     func setSeat(_ newSeat: SeatReport?) async -> LocationResult? {
         seat = newSeat
         clearSeat = newSeat == nil
-        return await report()
+        return await report(force: true)
     }
 
     private var constraint: CLBeaconIdentityConstraint? { beaconUuid.map { CLBeaconIdentityConstraint(uuid: $0) } }
@@ -77,7 +84,7 @@ final class LocationReporter: NSObject, CLLocationManagerDelegate {
         if let c = constraint, CLLocationManager.isRangingAvailable() { manager.startRangingBeacons(satisfying: c) }
     }
 
-    private func report() async -> LocationResult? {
+    private func report(force: Bool) async -> LocationResult? {
         let now = Date()
         sightings.removeAll { now.timeIntervalSince($0.at) > Self.beaconWindow }
         // One mean RSSI per beacon over the window smooths per-sample noise.
@@ -91,10 +98,14 @@ final class LocationReporter: NSObject, CLLocationManagerDelegate {
             .map { BeaconReport(uuid: $0.b.uuid, major: $0.b.major, minor: $0.b.minor, rssi: $0.sum / $0.n) }
             .sorted { $0.rssi > $1.rssi }
             .prefix(32)
+        let signature = LocationSignature(qrToken: qrToken, seat: seat, clearSeat: clearSeat, gps: gps, beacons: Array(beacons))
+        if !force, signature == sentSignature, now.timeIntervalSince(sentAt) < Self.heartbeat { return nil }
         let body = LocationReport(userId: userId, qrToken: qrToken, gps: gps, beacons: Array(beacons), seat: seat, clearSeat: clearSeat)
         do {
             let result = try await api.reportLocation(eventId, body)
             clearSeat = false
+            sentSignature = signature
+            sentAt = now
             onZone(result)
             return result
         } catch {
@@ -124,4 +135,27 @@ final class LocationReporter: NSObject, CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
+}
+
+/// What a location report says, reduced to what can change the zone: GPS rounded to ~10 m
+/// and accuracy by power of two, and which beacons are heard (the strongest first), not
+/// their exact signal strength. Equal signatures -> no need to report again yet.
+struct LocationSignature: Equatable {
+    let qrToken: String?
+    let seat: String?
+    let clearSeat: Bool
+    let gps: [Int]?
+    let strongestBeacon: String?
+    let beaconSet: [String]
+
+    init(qrToken: String?, seat: SeatReport?, clearSeat: Bool, gps: GpsReport?, beacons: [BeaconReport]) {
+        self.qrToken = qrToken
+        self.seat = seat.map { "\($0.gate ?? "")/\($0.section)/\($0.row)/\($0.seat)" }
+        self.clearSeat = clearSeat
+        self.gps = gps.map { [Int(($0.lat * 10_000).rounded()), Int(($0.lng * 10_000).rounded()),
+                              Int(log2(max(1, $0.accuracyM)).rounded())] }
+        let ids = beacons.map { "\($0.major)/\($0.minor ?? -1)" }
+        strongestBeacon = ids.first
+        beaconSet = ids.sorted()
+    }
 }

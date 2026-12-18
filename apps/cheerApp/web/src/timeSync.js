@@ -6,10 +6,14 @@
  */
 
 const SAMPLE_COUNT = 8;
+// Later checks use fewer round trips: at stadium scale every /time call counts, and the clock
+// barely drifts between checks. A check much noisier than the estimate we hold is ignored.
+const RESYNC_SAMPLE_COUNT = 4;
+const MAX_ESTIMATE_AGE_MS = 15 * 60_000; // past this, take any fresh estimate
 const KEEP_FRACTION = 0.75; // keep the best (lowest-RTT) 75%, discard the worst quarter
 const REQUEST_TIMEOUT_MS = 3000; // abort one hung /time round trip rather than stall the whole batch
-const MAX_ATTEMPTS = SAMPLE_COUNT * 2; // bound retries so a fully dead network still fails fast
-const MIN_SAMPLES = Math.ceil(SAMPLE_COUNT / 2); // don't trust an offset built from too few samples
+// Retries are bounded (2x the count) so a fully dead network still fails fast, and an offset
+// built from fewer than half the samples isn't trusted.
 
 async function fetchSample(timeEndpoint) {
   const controller = new AbortController();
@@ -33,12 +37,14 @@ async function fetchSample(timeEndpoint) {
  * @param {string} timeEndpoint e.g. "https://api.cheerapp.example/time"
  * @returns {Promise<{offsetMs: number, confidenceMs: number, sampledAt: number}>}
  */
-export async function measureOffset(timeEndpoint) {
+export async function measureOffset(timeEndpoint, sampleCount = SAMPLE_COUNT) {
+  const MAX_ATTEMPTS = sampleCount * 2;
+  const MIN_SAMPLES = Math.ceil(sampleCount / 2);
   const samples = [];
   // One bad round trip (timeout, dropped connection, bad JSON, ...) doesn't
   // cost the whole batch — skip it and keep sampling, bounded by MAX_ATTEMPTS
   // so a fully dead network still fails in finite time.
-  for (let attempt = 0; attempt < MAX_ATTEMPTS && samples.length < SAMPLE_COUNT; attempt++) {
+  for (let attempt = 0; attempt < MAX_ATTEMPTS && samples.length < sampleCount; attempt++) {
     try {
       samples.push(await fetchSample(timeEndpoint));
     } catch {
@@ -47,7 +53,7 @@ export async function measureOffset(timeEndpoint) {
   }
 
   if (samples.length < MIN_SAMPLES) {
-    throw new Error(`TimeSync: only ${samples.length}/${SAMPLE_COUNT} /time samples succeeded`);
+    throw new Error(`TimeSync: only ${samples.length}/${sampleCount} /time samples succeeded`);
   }
 
   samples.sort((a, b) => a.delay - b.delay);
@@ -65,6 +71,12 @@ export async function measureOffset(timeEndpoint) {
   };
 }
 
+/** Take a new estimate unless it's much noisier than a recent one we already hold. */
+export function acceptEstimate(current, confidenceMs, nowMs) {
+  if (current.offsetMs === null || nowMs - current.sampledAt > MAX_ESTIMATE_AGE_MS) return true;
+  return confidenceMs <= Math.max(current.confidenceMs * 2, current.confidenceMs + 30);
+}
+
 /**
  * Keeps a live offset estimate fresh by resampling on an interval.
  * Call .current() at schedule time to get the latest offset — a
@@ -73,19 +85,20 @@ export async function measureOffset(timeEndpoint) {
 export class TimeSync {
   /**
    * @param {string} timeEndpoint
-   * @param {number} resyncIntervalMs default 60s, per SYNC_DESIGN.md §2
+   * @param {number} resyncIntervalMs default 5 min (light 4-sample checks; see RESYNC_SAMPLE_COUNT)
    */
-  constructor(timeEndpoint, resyncIntervalMs = 60_000) {
+  constructor(timeEndpoint, resyncIntervalMs = 300_000) {
     this.timeEndpoint = timeEndpoint;
     this.resyncIntervalMs = resyncIntervalMs;
     this.offsetMs = null;
     this.confidenceMs = null;
+    this.sampledAt = 0;
     this._timer = null;
   }
 
   /** Resolves once the first sample lands; keeps resyncing after. */
   async start() {
-    await this._resync();
+    await this._resync(SAMPLE_COUNT);
     this._timer = setInterval(() => this._resync(), this.resyncIntervalMs);
   }
 
@@ -94,11 +107,13 @@ export class TimeSync {
     this._timer = null;
   }
 
-  async _resync() {
+  async _resync(sampleCount = RESYNC_SAMPLE_COUNT) {
     try {
-      const { offsetMs, confidenceMs } = await measureOffset(this.timeEndpoint);
+      const { offsetMs, confidenceMs } = await measureOffset(this.timeEndpoint, sampleCount);
+      if (!acceptEstimate(this, confidenceMs, Date.now())) return;
       this.offsetMs = offsetMs;
       this.confidenceMs = confidenceMs;
+      this.sampledAt = Date.now();
     } catch {
       // Keep the previous offset on a failed resync — a stale-but-valid
       // estimate beats none. Caller can inspect confidenceMs/age if it

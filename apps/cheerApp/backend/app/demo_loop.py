@@ -74,13 +74,22 @@ async def tick(event_id: str, play_id: str, every: int, now: datetime | None = N
                 now,
             )
             added += 1
-        return added
+    if added:
+        from app import live  # late import: live is independent, this just avoids import order games
+        await live.program_changed(event_id)
+    return added
 
 
 async def run(spec: str) -> None:
     loops = parse(spec)
     log.info("demo loops: %s", loops)
+    from app import live  # late import (see tick)
+
     while True:
+        # With several API processes only one runs the loop (a Redis lease; always true without Redis).
+        if not await live.leader("demo_loop", ttl=int(TICK_SECONDS * 3)):
+            await asyncio.sleep(TICK_SECONDS)
+            continue
         for event_id, play_id, every in loops:
             try:
                 await tick(event_id, play_id, every)

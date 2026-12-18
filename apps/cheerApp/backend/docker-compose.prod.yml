@@ -21,13 +21,18 @@ services:
       # Heart demo every 10 minutes (hh:00, hh:10, ...) for App Review and testers - app/demo_loop.py.
       # Remove to stop it.
       CHEERAPP_DEMO_LOOPS: "heart_demo:play_red_heart:600"
+      # Several API processes share live rooms, phone counts and the demo loop through Redis
+      # (app/live.py). One process handles ~6k joining phones on this host's cores (loadtest/);
+      # raise CHEERAPP_WORKERS (and the memory limit) on a bigger machine for stadium events.
+      CHEERAPP_REDIS_URL: redis://redis:6379/0
+      CHEERAPP_WORKERS: "3"
     networks:
       - default
       - refereex_shared_net
     volumes:
       - assets:/srv/backend/assets_store
     deploy:
-      # One replica: WebSocket presence counts live in-process.
+      # One replica with several worker processes (CHEERAPP_WORKERS) sharing Redis.
       replicas: 1
       update_config:
         order: start-first
@@ -38,10 +43,28 @@ services:
         delay: 5s
       resources:
         limits:
-          memory: 512M
+          # ~45 KB per connected phone plus ~150 MB per worker process.
+          memory: 2G
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "200mb"]
+    networks:
+      - default
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 5s
+      resources:
+        limits:
+          memory: 256M
 
   db:
     image: postgres:16-alpine
+    # Each API process may open CHEERAPP_DB_POOL + CHEERAPP_DB_POOL_OVERFLOW connections (10 + 10):
+    # keep workers x 20 under this (the default 100 was hit by 6 workers in the load test).
+    command: ["postgres", "-c", "max_connections=200"]
     environment:
       POSTGRES_USER: cheerapp
       POSTGRES_PASSWORD: ${CHEERAPP_DB_PASSWORD}
@@ -62,7 +85,7 @@ services:
         delay: 5s
       resources:
         limits:
-          memory: 512M
+          memory: 1G
 
 networks:
   default:

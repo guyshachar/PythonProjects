@@ -200,3 +200,50 @@ def test_zone_names_in_hebrew(admin):
     zones = admin.post(f"/events/{e['eventId']}/zones/from-place", json={"granularity": "seat", "lang": "he"}).json()["zones"]
     label = next(z["label"] for z in zones if z["zoneId"] == "A-r2-s1")
     assert label == "גוש A · שורה 2 · כסא 1"
+
+
+def test_phones_hear_program_changes_live(admin):
+    e = _event(admin, _place(admin)["placeId"])
+    eid = e["eventId"]
+    play = admin.post("/plays", json={"clientId": e["clientId"], "name": "Push", "effects": [
+        {"id": "p", "offsetMs": 0, "durationMs": 500, "type": "screen_paint", "params": {"hex": "#FF0000"}, "zones": ["ALL"]}]}).json()
+    with admin.websocket_connect(f"/events/{eid}/live?role=fan&userId=push-phone-1") as ws:
+        assert ws.receive_json()["type"] == "program_changed"  # the version, on connecting
+        sched = admin.post(f"/events/{eid}/plays", json={"playId": play["playId"], "startAtUtc": "2030-01-01T20:00:00Z"}).json()
+        msg = ws.receive_json()
+        assert msg["type"] == "program_changed" and msg["v"] > 0
+        admin.delete(f"/events/{eid}/plays/{sched['scheduleId']}")
+        assert ws.receive_json()["type"] == "program_changed"
+
+
+def test_location_reports_are_batched_but_never_lost(admin):
+    from app import location_buffer
+
+    e = _event(admin, _place(admin)["placeId"])
+    eid = e["eventId"]
+    admin.post(f"/events/{eid}/zones/from-place", json={"granularity": "section"})
+    admin.post(f"/events/{eid}/users", json={"userId": "batch-phone-1"})
+    assert admin.post(f"/events/{eid}/location", json={"userId": "batch-phone-1", "seat": {"section": "B", "row": "1", "seat": "1"}}).json()["zoneId"] == "B"
+    assert location_buffer.prior(eid, "batch-phone-1") is not None  # not written yet
+    # The next report (no seat) still knows the seat from the pending one.
+    assert admin.post(f"/events/{eid}/location", json={"userId": "batch-phone-1"}).json()["zoneId"] == "B"
+    # Admin views flush first, so they see it at once.
+    crowd = admin.get(f"/events/{eid}/crowd").json()
+    assert crowd["totalDevices"] == 1
+    assert location_buffer.prior(eid, "batch-phone-1") is None
+    # Leaving right after a report: the pending report must not bring the phone back.
+    admin.post(f"/events/{eid}/location", json={"userId": "batch-phone-1"})
+    admin.delete(f"/events/{eid}/users/batch-phone-1")
+    assert admin.get(f"/events/{eid}/crowd").json()["totalDevices"] == 0
+
+
+def test_run_now_and_changes_show_in_the_program_at_once(admin):
+    e = _event(admin, _place(admin)["placeId"])
+    eid = e["eventId"]
+    play = admin.post("/plays", json={"clientId": e["clientId"], "name": "Now", "effects": [
+        {"id": "p", "offsetMs": 0, "durationMs": 500, "type": "screen_paint", "params": {"hex": "#FF0000"}, "zones": ["ALL"]}]}).json()
+    assert admin.get(f"/events/{eid}/program").json()["plays"] == []  # now cached
+    admin.post(f"/events/{eid}/run-now", json={"playId": play["playId"], "leadSeconds": 10})
+    assert len(admin.get(f"/events/{eid}/program").json()["plays"]) == 1
+    admin.post(f"/events/{eid}/plays", json={"playId": play["playId"], "startAtUtc": "2030-01-01T20:00:00Z"})
+    assert len(admin.get(f"/events/{eid}/program").json()["plays"]) == 2

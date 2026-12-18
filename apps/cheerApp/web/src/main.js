@@ -32,8 +32,11 @@ import { SUPPORTED_LANGS, applyLangToDocument, detectLang, saveLang, t } from ".
 
 // Served by the API itself (/web/ in production) -> same origin; the local dev server (:8080) -> :5100.
 const API_BASE = window.CHEERAPP_API_BASE || (location.pathname.startsWith("/web/") ? location.origin : "http://localhost:5100");
-const PROGRAM_POLL_INTERVAL_MS = 5000; // while nothing is scheduled yet
-const PROGRAM_REFRESH_MS = 30_000; // once running
+const PROGRAM_POLL_INTERVAL_MS = 60_000; // while nothing is scheduled yet (a live "program_changed" wakes it sooner)
+// Program changes arrive over the live channel ("program_changed"); this slow re-download is
+// only the backup for a phone whose live connection was down at the time.
+const PROGRAM_REFRESH_MS = 300_000; // once running
+const PROGRAM_CHANGED_SPREAD_MS = 3_000; // a crowd re-downloads over 3 s, not all at once
 
 const stage = document.getElementById("stage");
 const statusEl = document.getElementById("status");
@@ -210,6 +213,7 @@ function removeJoinGate() {
 // into every program we use until they've finished.
 const pushedRuns = [];
 let onPushed = () => {};
+let onProgramChanged = () => {};
 
 function mergePushed(program) {
   const known = new Set(program.plays.map((sp) => sp.scheduleId));
@@ -225,6 +229,10 @@ function handleLiveMessage(raw) {
   try {
     msg = JSON.parse(raw);
   } catch {
+    return;
+  }
+  if (msg?.type === "program_changed") {
+    setTimeout(() => onProgramChanged(msg.v), Math.random() * PROGRAM_CHANGED_SPREAD_MS);
     return;
   }
   if (msg?.type !== "run_now" || !msg.scheduledPlay) return;
@@ -259,14 +267,16 @@ function keepPresence(eventId, userId) {
 
 /** Poll the program until at least one play is scheduled. */
 async function waitForProgram(api, eventId, onWaiting) {
+  let v = null;
   for (;;) {
-    const program = mergePushed(await api.getProgram(eventId));
+    const program = mergePushed(await api.getProgram(eventId, v));
     if (program.plays.length) return program;
     onWaiting();
-    // A pushed "run now" ends the wait at once.
-    await new Promise((resolve) => {
-      setTimeout(resolve, PROGRAM_POLL_INTERVAL_MS);
-      onPushed = resolve;
+    // A pushed "run now" or "program_changed" ends the wait at once.
+    v = await new Promise((resolve) => {
+      setTimeout(() => resolve(null), PROGRAM_POLL_INTERVAL_MS);
+      onPushed = () => resolve(null);
+      onProgramChanged = resolve;
     });
   }
 }
@@ -376,16 +386,19 @@ async function main() {
 
   // Pick up plays scheduled/edited/removed after joining. A failed refresh
   // (network, or an asset that won't download) keeps running what we have.
-  const refreshTimer = setInterval(async () => {
+  const refresh = async (v = null) => {
     try {
-      const next = mergePushed(await api.getProgram(eventId));
+      const next = mergePushed(await api.getProgram(eventId, v));
       await runner.prepare(next);
       runner.sync(next);
       program = next;
     } catch (err) {
       console.warn("program refresh failed", err);
     }
-  }, PROGRAM_REFRESH_MS + Math.floor(Math.random() * 10_000)); // per-phone 30-40 s, so a crowd doesn't refresh in lockstep
+  };
+  onProgramChanged = refresh;
+  // Per-phone 5-6 min, so a crowd doesn't refresh in lockstep.
+  const refreshTimer = setInterval(refresh, PROGRAM_REFRESH_MS + Math.floor(Math.random() * 60_000));
 
   const foregroundReminder = t(lang, "foregroundReminder");
   const updateStatus = () => {
@@ -400,6 +413,7 @@ async function main() {
   window.addEventListener("beforeunload", () => {
     clearInterval(statusTimer);
     clearInterval(refreshTimer);
+    onProgramChanged = () => {};
     stopPresence();
     locReporter.stop();
     runner.stop();

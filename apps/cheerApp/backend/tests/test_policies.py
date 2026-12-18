@@ -99,6 +99,8 @@ def test_program_is_edge_cacheable_with_etag(admin):
 def test_run_now_schedules_and_pushes_to_connected_phones(admin):
     ev, _, paint = _setup(admin, "concert")
     with admin.websocket_connect(f"/events/{ev}/live?role=fan") as ws:
+        hello = ws.receive_json()  # on connecting: the current program version
+        assert hello["type"] == "program_changed"
         r = admin.post(f"/events/{ev}/run-now", json={"playId": paint})
         assert r.status_code == 201, r.text
         assert r.json()["phonesNotified"] == 1
@@ -145,3 +147,17 @@ def test_effect_hint_and_old_action_names(admin):
     too_long = admin.post("/plays", json={"clientId": client, "name": "X", "effects": [
         {"id": "w", "offsetMs": 0, "durationMs": 1, "type": "flash", "params": {}, "zones": ["ALL"], "hint": "x" * 141}]})
     assert too_long.status_code == 422
+
+
+def test_a_phone_that_missed_run_now_catches_up_when_it_reconnects(admin):
+    ev, _, paint = _setup(admin, "concert")
+    with admin.websocket_connect(f"/events/{ev}/live?role=fan") as ws:
+        before = ws.receive_json()["v"]
+    r = admin.post(f"/events/{ev}/run-now", json={"playId": paint})  # the phone is offline
+    assert r.json()["phonesNotified"] == 0
+    with admin.websocket_connect(f"/events/{ev}/live?role=fan") as ws:
+        hello = ws.receive_json()
+    # told a newer version on reconnecting, so it re-downloads the program - which has the run
+    assert hello["type"] == "program_changed" and hello["v"] > before
+    plays = admin.get(f"/events/{ev}/program", params={"v": hello["v"]}).json()["plays"]
+    assert any(p["scheduleId"] == r.json()["scheduleId"] for p in plays)

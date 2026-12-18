@@ -24,5 +24,5 @@ EXPOSE 5100
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=5 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:5100/time', timeout=3)"
 
-# Apply migrations, then serve. One worker: live channels (WebSocket presence) are in-process.
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 5100 --proxy-headers --forwarded-allow-ips='*'"]
+# Apply migrations, then serve. CHEERAPP_WORKERS > 1 needs CHEERAPP_REDIS_URL (app/live.py).
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 5100 --workers ${CHEERAPP_WORKERS:-1} --proxy-headers --forwarded-allow-ips='*'"]

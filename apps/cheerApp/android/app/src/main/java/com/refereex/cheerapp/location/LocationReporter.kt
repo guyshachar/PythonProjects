@@ -33,7 +33,9 @@ import java.security.SecureRandom
 
 /**
  * Collects this phone's location signals - zone QR token, BLE iBeacons, GPS - and reports them
- * to POST /events/{id}/location every [REPORT_INTERVAL_MS]. The backend fuses them into one
+ * to POST /events/{id}/location - checked every [REPORT_INTERVAL_MS], sent only when they
+ * changed ([LocationSignature]) or every [HEARTBEAT_MS] so the phone still counts as located.
+ * At stadium scale this cuts location traffic by an order of magnitude. The backend fuses them into one
  * zone (backend/app/location.py) and [onZone] receives it; the cue engine reads the latest zone
  * at fire time, so a fan who moves stands gets their new zone's cues.
  *
@@ -61,6 +63,8 @@ class LocationReporter(
     @Volatile private var clearSeat = false
     private var job: Job? = null
     private var scanning = false
+    private var sentSignature: LocationSignature? = null
+    private var sentAt = 0L
 
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -79,9 +83,10 @@ class LocationReporter(
         startGps()
         startBeaconScan()
         job = scope.launch {
+            report(force = true)
             while (isActive) {
-                report()
                 delay(REPORT_INTERVAL_MS)
+                report(force = false)
             }
         }
     }
@@ -97,21 +102,26 @@ class LocationReporter(
     suspend fun setSeat(newSeat: SeatReport?): LocationResultDto? {
         seat = newSeat
         clearSeat = newSeat == null
-        return report()
+        return report(force = true)
     }
 
-    private suspend fun report(): LocationResultDto? {
+    private suspend fun report(force: Boolean): LocationResultDto? {
+        val now = System.currentTimeMillis()
         val body = LocationReport(
             userId = userId,
             qrToken = qrToken,
             gps = gps,
-            beacons = beacons.snapshot(System.currentTimeMillis()),
+            beacons = beacons.snapshot(now),
             seat = seat,
             clearSeat = clearSeat,
         )
+        val signature = LocationSignature.of(body)
+        if (!force && signature == sentSignature && now - sentAt < HEARTBEAT_MS) return null
         return runCatching { api.reportLocation(eventId, body) }
             .onSuccess {
                 clearSeat = false
+                sentSignature = signature
+                sentAt = now
                 onZone(it)
             }
             .onFailure { Log.d(TAG, "location report failed: ${it.message}") }
@@ -164,6 +174,7 @@ class LocationReporter(
     private companion object {
         const val TAG = "LocationReporter"
         const val REPORT_INTERVAL_MS = 10_000L
+        const val HEARTBEAT_MS = 60_000L
         const val GPS_INTERVAL_MS = 5_000L
     }
 }
@@ -201,5 +212,34 @@ class BeaconWindow(private val windowMs: Long = 10_000) {
         return sightings.groupBy { it.first }.map { (id, list) ->
             BeaconReport(id.uuid, id.major, id.minor, list.map { it.second }.average())
         }.sortedByDescending { it.rssi }.take(32)
+    }
+}
+
+/**
+ * What a location report says, reduced to what can change the zone: GPS rounded to ~10 m and
+ * accuracy by power of two, and which beacons are heard (strongest first), not their exact
+ * signal strength. Equal signatures -> no need to report again yet. Same rule as iOS and web.
+ */
+data class LocationSignature(
+    val qrToken: String?,
+    val seat: SeatReport?,
+    val clearSeat: Boolean,
+    val gps: List<Long>?,
+    val strongestBeacon: String?,
+    val beaconSet: List<String>,
+) {
+    companion object {
+        fun of(r: LocationReport): LocationSignature {
+            val ids = r.beacons.map { "${it.major}/${it.minor ?: -1}" }
+            return LocationSignature(
+                qrToken = r.qrToken,
+                seat = r.seat,
+                clearSeat = r.clearSeat,
+                gps = r.gps?.let { listOf(Math.round(it.lat * 10_000), Math.round(it.lng * 10_000),
+                    Math.round(kotlin.math.log2(maxOf(1.0, it.accuracyM)))) },
+                strongestBeacon = ids.firstOrNull(),
+                beaconSet = ids.sorted(),
+            )
+        }
     }
 }

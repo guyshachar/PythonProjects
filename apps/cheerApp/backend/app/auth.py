@@ -47,6 +47,7 @@ import httpx
 import jwt
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -301,12 +302,18 @@ async def bootstrap_admins() -> None:
     mobiles = settings().bootstrap_admins
     if not mobiles:
         return
-    async with SessionLocal() as session:
-        for mobile in mobiles:
-            account = await _account_for_mobile(session, mobile, create_fan=True)
-            if account.role != "admin":
-                account.role = "admin"
-        await session.commit()
+    for attempt in range(3):
+        try:
+            async with SessionLocal() as session:
+                for mobile in mobiles:
+                    account = await _account_for_mobile(session, mobile, create_fan=True)
+                    if account.role != "admin":
+                        account.role = "admin"
+                await session.commit()
+            break
+        except IntegrityError:  # another API process created the same account at the same moment
+            if attempt == 2:
+                raise
     log.info("bootstrap admins ensured: %d", len(mobiles))
 
 

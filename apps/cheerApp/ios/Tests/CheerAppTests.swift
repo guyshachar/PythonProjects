@@ -116,4 +116,26 @@ final class ProgramTests: XCTestCase {
         XCTAssertNotNil(Color(hex: "00ff0080"))
         XCTAssertNil(Color(hex: "red"))
     }
+
+    func testClockCheckIgnoresMuchNoisierEstimate() {
+        let held = OffsetEstimate(offsetMs: 10, confidenceMs: 40)
+        XCTAssertTrue(OffsetMath.accept(newConfidenceMs: 70, current: held, currentAgeMs: 60_000))
+        XCTAssertFalse(OffsetMath.accept(newConfidenceMs: 200, current: held, currentAgeMs: 60_000))
+        XCTAssertTrue(OffsetMath.accept(newConfidenceMs: 200, current: held, currentAgeMs: 20 * 60_000))  // too old: take it
+        XCTAssertTrue(OffsetMath.accept(newConfidenceMs: 500, current: nil, currentAgeMs: 0))
+        XCTAssertNoThrow(try OffsetMath.estimate((0..<2).map { _ in TimeSample(delayMs: 30, offsetMs: 5) }, expected: 4))
+    }
+
+    func testLocationSignatureIgnoresJitterButNotMoves() {
+        let a = GpsReport(lat: 32.10001, lng: 34.80001, accuracyM: 12)
+        let jitter = GpsReport(lat: 32.10003, lng: 34.80002, accuracyM: 14)
+        let moved = GpsReport(lat: 32.1009, lng: 34.8001, accuracyM: 12)
+        let b1 = BeaconReport(uuid: "u", major: 3, minor: nil, rssi: -60), b2 = BeaconReport(uuid: "u", major: 4, minor: nil, rssi: -70)
+        let base = LocationSignature(qrToken: nil, seat: nil, clearSeat: false, gps: a, beacons: [b1, b2])
+        XCTAssertEqual(base, LocationSignature(qrToken: nil, seat: nil, clearSeat: false, gps: jitter,
+                                               beacons: [BeaconReport(uuid: "u", major: 3, minor: nil, rssi: -58), b2]))
+        XCTAssertNotEqual(base, LocationSignature(qrToken: nil, seat: nil, clearSeat: false, gps: moved, beacons: [b1, b2]))
+        XCTAssertNotEqual(base, LocationSignature(qrToken: nil, seat: nil, clearSeat: false, gps: a, beacons: [b2, b1]))
+        XCTAssertNotEqual(base, LocationSignature(qrToken: nil, seat: SeatReport(section: "A", row: "1", seat: "2"), clearSeat: false, gps: a, beacons: [b1, b2]))
+    }
 }

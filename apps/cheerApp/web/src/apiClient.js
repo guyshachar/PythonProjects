@@ -120,8 +120,10 @@ export class ApiClient {
 
   /** Every play scheduled in the event, with effects + assets, in start order.
    * @returns {Promise<{eventId: string, plays: {scheduleId: string, startAtUtc: string, play: object}[]}>} */
-  async getProgram(eventId) {
-    return this._get(`/events/${encodeURIComponent(eventId)}/program`);
+  /** v: the version from a live "program_changed" message - a new cache key, so the edge
+   * can't hand back the copy it cached before the change. */
+  async getProgram(eventId, v = null) {
+    return this._get(`/events/${encodeURIComponent(eventId)}/program${v ? `?v=${encodeURIComponent(v)}` : ""}`);
   }
 
   /** Register this phone as a participant. userType null -> the event's default. */

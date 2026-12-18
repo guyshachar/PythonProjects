@@ -55,7 +55,10 @@ class ApiClient(baseUrl: String) {
         post("/events/${enc(eventId)}/location", json.encodeToString(LocationReport.serializer(), report))
 
     /** Every play scheduled in the event (possibly none yet), with effects and assets. */
-    suspend fun getProgram(eventId: String): Program = get("/events/${enc(eventId)}/program")
+    /** v: the version from a live "program_changed" message - a new cache key, so the edge
+     *  can't hand back the copy it cached before the change. */
+    suspend fun getProgram(eventId: String, v: Long? = null): Program =
+        get("/events/${enc(eventId)}/program" + (v?.let { "?v=$it" } ?: ""))
 
     /** Register as a participant. userType null -> the event's default user type. */
     /** The fan left: the server forgets this phone so the admin's counts drop right away. */

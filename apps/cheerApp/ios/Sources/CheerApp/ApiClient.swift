@@ -34,7 +34,11 @@ final class ApiClient: @unchecked Sendable {
     }
 
     /// Every play scheduled in the event (possibly none yet), with effects and assets.
-    func getProgram(_ eventId: String) async throws -> Program { try await get("/events/\(enc(eventId))/program") }
+    /// v: the version from a live "program_changed" message - a new cache key, so the edge
+    /// can't hand back the copy it cached before the change.
+    func getProgram(_ eventId: String, v: Int64? = nil) async throws -> Program {
+        try await get("/events/\(enc(eventId))/program" + (v.map { "?v=\($0)" } ?? ""))
+    }
 
     /// Register as a participant. userType nil -> the event's default user type. A signed-in
     /// fan passes their access token so the participation is linked to their account.

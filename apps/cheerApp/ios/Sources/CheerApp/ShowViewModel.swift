@@ -23,8 +23,13 @@ enum Phase: Equatable {
 @MainActor
 final class ShowViewModel: ObservableObject {
     private static let log = Logger(subsystem: "com.guyshachar.cheerapp", category: "Show")
-    private static let programPollNs: UInt64 = 5_000_000_000
-    private static let programRefreshNs: UInt64 = 30_000_000_000
+    /// While nothing is scheduled yet; a live "program_changed" or "run_now" ends the wait sooner.
+    private static let programPollNs: UInt64 = 60_000_000_000
+    /// Program changes arrive over the live channel ("program_changed"); this slow re-download
+    /// is only the backup for a phone whose live connection was down at the time.
+    private static let programRefreshNs: UInt64 = 300_000_000_000
+    /// A crowd re-downloads a changed program spread over 3 s, not all at once.
+    private static let programChangedSpreadNs: UInt64 = 3_000_000_000
 
     static let defaultServer = (Bundle.main.object(forInfoDictionaryKey: "API_BASE_URL") as? String) ?? "http://localhost:5100"
 
@@ -48,6 +53,9 @@ final class ShowViewModel: ObservableObject {
     /// refresh could see them up to ~40 s late); merged into every program until they're over.
     private var pushedRuns: [ScheduledPlay] = []
     private var pushedVersion = 0
+    /// Bumped by each live "program_changed"; programV is its version, used as a cache key.
+    private var programChangedCount = 0
+    private var programV: Int64?
     private var onPushed: (() -> Void)?
 
     private var runTask: Task<Void, Never>?
@@ -219,10 +227,12 @@ final class ShowViewModel: ObservableObject {
         scheduleReminders(t, program)
         while program.plays.isEmpty {
             phase = .waiting(zoneId: zoneId, confidenceMs: Int((sync.confidenceMs ?? 0).rounded()))
-            // Poll every 5 s, but a pushed "run now" ends the wait at once.
-            let seen = pushedVersion
-            for _ in 0..<20 where pushedVersion == seen { try await Task.sleep(nanoseconds: Self.programPollNs / 20) }
-            program = merged(pushedVersion != seen ? program : try await api.getProgram(t.eventId))
+            // Check once a minute, but a pushed "run now" or "program_changed" ends the wait at once.
+            let seen = pushedVersion, changed = programChangedCount
+            for _ in 0..<240 where pushedVersion == seen && programChangedCount == changed {
+                try await Task.sleep(nanoseconds: Self.programPollNs / 240)
+            }
+            program = merged(pushedVersion != seen ? program : try await api.getProgram(t.eventId, v: programV))
         }
 
         let store = AssetStore(session: api.session, resolveUrl: api.resolveAssetUrl)
@@ -269,11 +279,21 @@ final class ShowViewModel: ObservableObject {
         // what we have.
         refreshTask = Task { [weak self] in
             while !Task.isCancelled {
-                // 30-40 s with random spread, so a stadium's phones don't refresh in lockstep.
-                try? await Task.sleep(nanoseconds: Self.programRefreshNs + UInt64.random(in: 0...10_000_000_000))
+                // Wake on a live "program_changed", else every 5-6 min (random, so phones don't
+                // refresh in lockstep).
+                let changed = self?.programChangedCount ?? 0
+                let backupNs = Self.programRefreshNs + UInt64.random(in: 0...60_000_000_000)
+                var waitedNs: UInt64 = 0
+                while waitedNs < backupNs, !Task.isCancelled, (self?.programChangedCount ?? changed) == changed {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    waitedNs += 500_000_000
+                }
                 guard !Task.isCancelled, let self, self.target == t else { return }
+                if self.programChangedCount != changed {
+                    try? await Task.sleep(nanoseconds: UInt64.random(in: 0...Self.programChangedSpreadNs))
+                }
                 do {
-                    let next = self.merged(try await api.getProgram(t.eventId))
+                    let next = self.merged(try await api.getProgram(t.eventId, v: self.programV))
                     try await prepare(next)
                     guard !Task.isCancelled else { return }
                     syncEngines(next)
@@ -303,14 +323,20 @@ final class ShowViewModel: ObservableObject {
 
     private struct LiveMessage: Decodable {
         let type: String
+        var v: Int64?
         var leadSeconds: Int?
         var scheduledPlay: ScheduledPlay?
     }
 
     /// A message on the live channel: "run_now" adds the play at once and notifies the fan.
     private func handleLive(_ text: String) {
-        guard let data = text.data(using: .utf8), let msg = try? JSONDecoder().decode(LiveMessage.self, from: data),
-              msg.type == "run_now", let sp = msg.scheduledPlay, let t = target else { return }
+        guard let data = text.data(using: .utf8), let msg = try? JSONDecoder().decode(LiveMessage.self, from: data) else { return }
+        if msg.type == "program_changed" {
+            programV = msg.v
+            programChangedCount += 1
+            return
+        }
+        guard msg.type == "run_now", let sp = msg.scheduledPlay, let t = target else { return }
         guard !pushedRuns.contains(where: { $0.scheduleId == sp.scheduleId }) else { return }
         pushedRuns.append(sp)
         pushedVersion += 1

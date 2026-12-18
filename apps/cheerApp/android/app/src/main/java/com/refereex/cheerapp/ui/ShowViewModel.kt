@@ -127,11 +127,22 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     @kotlinx.serialization.Serializable
-    private data class LiveMessage(val type: String, val leadSeconds: Int = 10, val scheduledPlay: ScheduledPlay? = null)
+    private data class LiveMessage(
+        val type: String, val leadSeconds: Int = 10, val scheduledPlay: ScheduledPlay? = null, val v: Long? = null,
+    )
+
+    /** Bumped by each live "program_changed"; programV is its version, used as a cache key. */
+    @Volatile private var programChangedCount = 0
+    @Volatile private var programV: Long? = null
 
     /** A message on the live channel: "run_now" adds the play at once and notifies the fan. */
     private fun handleLive(text: String) {
         val msg = runCatching { liveJson.decodeFromString(LiveMessage.serializer(), text) }.getOrNull() ?: return
+        if (msg.type == "program_changed") {
+            programV = msg.v
+            programChangedCount++
+            return
+        }
         val sp = msg.scheduledPlay ?: return
         val t = target ?: return
         if (msg.type != "run_now" || pushedRuns.any { it.scheduleId == sp.scheduleId }) return
@@ -401,10 +412,11 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
         scheduleReminders(t, program)
         while (program.plays.isEmpty()) {
             phase = Phase.WaitingForShow(zoneId, sync.confidenceMs?.roundToInt(), published = false)
-            // Poll every few seconds, but a pushed "run now" ends the wait at once.
+            // Check once a minute, but a pushed "run now" or "program_changed" ends the wait at once.
             val seen = pushedVersion
-            repeat(20) { if (pushedVersion == seen) delay(PROGRAM_POLL_MS / 20) }
-            program = merged(if (pushedVersion != seen) program else api.getProgram(t.eventId))
+            val changed = programChangedCount
+            repeat(240) { if (pushedVersion == seen && programChangedCount == changed) delay(PROGRAM_POLL_MS / 240) }
+            program = merged(if (pushedVersion != seen) program else api.getProgram(t.eventId, programV))
         }
 
         val store = AssetStore(getApplication(), api.http, api::resolveAssetUrl).also { assets = it }
@@ -457,10 +469,19 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
         // what we have.
         viewModelScope.launch {
             while (isActive && target == t) {
-                // 30-40 s with random spread, so a stadium's phones don't refresh in lockstep.
-                delay(PROGRAM_REFRESH_MS + kotlin.random.Random.nextLong(0, 10_000))
+                // Wake on a live "program_changed", else every 5-6 min (random, so phones don't
+                // refresh in lockstep).
+                val changed = programChangedCount
+                val backupMs = PROGRAM_REFRESH_MS + kotlin.random.Random.nextLong(0, 60_000)
+                var waited = 0L
+                while (waited < backupMs && programChangedCount == changed && target == t) {
+                    delay(500)
+                    waited += 500
+                }
+                if (target != t) break
+                if (programChangedCount != changed) delay(kotlin.random.Random.nextLong(0, PROGRAM_CHANGED_SPREAD_MS))
                 runCatching {
-                    val next = merged(api.getProgram(t.eventId))
+                    val next = merged(api.getProgram(t.eventId, programV))
                     prepare(next)
                     sync(next)
                     if (next != program) scheduleReminders(t, next)
@@ -516,7 +537,12 @@ class ShowViewModel(app: Application) : AndroidViewModel(app) {
 
     private companion object {
         const val TAG = "ShowViewModel"
-        const val PROGRAM_POLL_MS = 5000L
-        const val PROGRAM_REFRESH_MS = 30_000L
+        /** While nothing is scheduled yet; a live "program_changed" or "run_now" ends the wait sooner. */
+        const val PROGRAM_POLL_MS = 60_000L
+        /** Changes arrive over the live channel; this slow re-download is the backup for a phone
+         *  whose live connection was down at the time. */
+        const val PROGRAM_REFRESH_MS = 300_000L
+        /** A crowd re-downloads a changed program spread over 3 s, not all at once. */
+        const val PROGRAM_CHANGED_SPREAD_MS = 3_000L
     }
 }

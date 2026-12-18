@@ -8,17 +8,26 @@ struct OffsetEstimate: Equatable { let offsetMs: Double; let confidenceMs: Doubl
 
 enum OffsetMath {
     static let sampleCount = 8
+    /// Later checks use fewer round trips: at stadium scale every /time call counts, and the
+    /// clock barely drifts between checks (web/src/timeSync.js does the same).
+    static let resyncSampleCount = 4
     static let keepFraction = 0.75
-    static let minSamples = Int((Double(sampleCount) / 2).rounded(.up))
+    static let maxEstimateAgeMs = 15.0 * 60_000
+
+    /// Take a new estimate unless it's much noisier than a recent one we already hold.
+    static func accept(newConfidenceMs: Double, current: OffsetEstimate?, currentAgeMs: Double) -> Bool {
+        guard let current, currentAgeMs <= maxEstimateAgeMs else { return true }
+        return newConfidenceMs <= max(current.confidenceMs * 2, current.confidenceMs + 30)
+    }
 
     /// t0/t3 client send/receive, t1/t2 server receive/send - all epoch ms.
     static func sample(t0: Double, t1: Double, t2: Double, t3: Double) -> TimeSample {
         TimeSample(delayMs: (t3 - t0) - (t2 - t1), offsetMs: ((t1 - t0) + (t2 - t3)) / 2)
     }
 
-    static func estimate(_ samples: [TimeSample]) throws -> OffsetEstimate {
-        guard samples.count >= minSamples else {
-            throw ApiError(message: "Clock sync failed: only \(samples.count)/\(sampleCount) /time samples succeeded", status: 0)
+    static func estimate(_ samples: [TimeSample], expected: Int = sampleCount) throws -> OffsetEstimate {
+        guard samples.count >= Int((Double(expected) / 2).rounded(.up)) else {
+            throw ApiError(message: "Clock sync failed: only \(samples.count)/\(expected) /time samples succeeded", status: 0)
         }
         let keep = max(1, Int((Double(samples.count) * keepFraction).rounded(.up)))
         let kept = samples.sorted { $0.delayMs < $1.delayMs }.prefix(keep)
@@ -37,9 +46,10 @@ final class TimeSync: @unchecked Sendable {
     private let lock = NSLock()
     private var _offset: Double?
     private var _confidence: Double?
+    private var sampledAt: Double = 0
     private var task: Task<Void, Never>?
 
-    init(url: URL, resyncInterval: TimeInterval = 60) {
+    init(url: URL, resyncInterval: TimeInterval = 300) {
         self.url = url
         self.resyncInterval = resyncInterval
         let cfg = URLSessionConfiguration.ephemeral
@@ -53,13 +63,13 @@ final class TimeSync: @unchecked Sendable {
 
     /// Returns once the first estimate lands (throws if it can't), then keeps resyncing.
     func start() async throws {
-        apply(try await measure())
+        apply(try await measure(OffsetMath.sampleCount))
         task = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64((self?.resyncInterval ?? 60) * 1e9))
+                try? await Task.sleep(nanoseconds: UInt64((self?.resyncInterval ?? 300) * 1e9))
                 guard let self, !Task.isCancelled else { return }
-                // Keep the previous offset on a failed resync - stale-but-valid beats none.
-                if let e = try? await self.measure() { self.apply(e) }
+                // Keep the previous offset on a failed or noisy check - stale-but-valid beats none.
+                if let e = try? await self.measure(OffsetMath.resyncSampleCount) { self.applyIfBetter(e) }
             }
         }
     }
@@ -76,13 +86,21 @@ final class TimeSync: @unchecked Sendable {
         lock.withLock {
             _offset = e.offsetMs
             _confidence = e.confidenceMs
+            sampledAt = Self.nowMs()
         }
     }
 
-    private func measure() async throws -> OffsetEstimate {
+    private func applyIfBetter(_ e: OffsetEstimate) {
+        let (current, age): (OffsetEstimate?, Double) = lock.withLock {
+            (_offset.flatMap { o in _confidence.map { OffsetEstimate(offsetMs: o, confidenceMs: $0) } }, Self.nowMs() - sampledAt)
+        }
+        if OffsetMath.accept(newConfidenceMs: e.confidenceMs, current: current, currentAgeMs: age) { apply(e) }
+    }
+
+    private func measure(_ count: Int) async throws -> OffsetEstimate {
         var samples: [TimeSample] = []
         var attempts = 0
-        while attempts < OffsetMath.sampleCount * 2 && samples.count < OffsetMath.sampleCount {
+        while attempts < count * 2 && samples.count < count {
             attempts += 1
             do {
                 let t0 = Self.nowMs()
@@ -94,7 +112,7 @@ final class TimeSync: @unchecked Sendable {
                 continue
             }
         }
-        return try OffsetMath.estimate(samples)
+        return try OffsetMath.estimate(samples, expected: count)
     }
 
     static func nowMs() -> Double { Date().timeIntervalSince1970 * 1000 }

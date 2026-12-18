@@ -11,7 +11,11 @@
  * and gone when the tab closes (privacy rule in docs/LOCATION_ID.md).
  */
 
+// Signals are checked every 15 s, but a report only goes out when they changed, or once a
+// minute so the phone still counts as located (the server's window is 2 minutes). At stadium
+// scale this cuts location traffic by an order of magnitude.
 const REPORT_INTERVAL_MS = 15_000;
+const HEARTBEAT_MS = 60_000;
 
 /** Anonymous participant id for this event, per browser tab session. */
 export function userIdFor(eventId) {
@@ -56,7 +60,7 @@ export class LocationReporter {
       );
     }
     const result = await this.report();
-    this._timer = setInterval(() => this.report(), REPORT_INTERVAL_MS);
+    this._timer = setInterval(() => this.reportIfNeeded(), REPORT_INTERVAL_MS);
     return result;
   }
 
@@ -73,7 +77,20 @@ export class LocationReporter {
     return this.report();
   }
 
+  /** GPS rounded to ~10 m: jitter within that never changes a zone. */
+  _signature() {
+    const g = this.gps;
+    return JSON.stringify([this.qrToken, this.seat, this._clearSeat,
+      g ? [g.lat.toFixed(4), g.lng.toFixed(4), Math.round(Math.log2(Math.max(1, g.accuracyM)))] : null]);
+  }
+
+  reportIfNeeded(nowMs = Date.now()) {
+    if (this._signature() === this._sentSignature && nowMs - this._sentAt < HEARTBEAT_MS) return null;
+    return this.report();
+  }
+
   async report() {
+    const signature = this._signature();
     const body = { userId: this.userId };
     if (this.qrToken) body.qrToken = this.qrToken;
     if (this.gps) body.gps = this.gps;
@@ -89,6 +106,8 @@ export class LocationReporter {
       if (!res.ok) return null;
       const result = await res.json();
       this._clearSeat = false;
+      this._sentSignature = signature;
+      this._sentAt = Date.now();
       this.onZone(result);
       return result;
     } catch {

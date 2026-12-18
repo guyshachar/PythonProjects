@@ -7,6 +7,7 @@ section for the migration workflow. Nothing here calls
 """
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -19,7 +20,15 @@ class Base(DeclarativeBase):
     pass
 
 
-engine = create_async_engine(database_url(), pool_pre_ping=True)
+# Pool per API process. No pre-ping (it doubles round trips under load): connections are
+# recycled every 5 minutes instead, and a dead one fails just that request.
+engine = create_async_engine(
+    database_url(),
+    pool_size=int(os.environ.get("CHEERAPP_DB_POOL", "10")),
+    max_overflow=int(os.environ.get("CHEERAPP_DB_POOL_OVERFLOW", "10")),
+    pool_recycle=300,
+    pool_timeout=10,
+)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
